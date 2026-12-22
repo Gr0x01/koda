@@ -47,12 +47,15 @@ import {
   loadArchivedBody,
   loadArchivedMeta,
   loadProjectSessions,
+  loadProjectSessionsShared,
   MAX_CORRUPT_BACKUPS,
   noteProjectClosed,
   noteProjectOpened,
   pruneGhostSessions,
   purgeProjectSessions,
   readClaudeConversationReplay,
+  readPersistedSession,
+  listHotSessions,
   saveArchivedMeta,
   saveProjectSessions,
   saveWindowBounds,
@@ -362,6 +365,61 @@ describe('archive storage split', () => {
     expect(got.map((m) => m.id)).toEqual(['old', 'recent'])
     expect(loadArchivedBody(p, 'old')).toEqual([{ id: 1 }]) // the transcript its row still points at
     expect(loadArchivedBody(p, 'recent')).toEqual([{ id: 2 }])
+  })
+})
+
+describe('main-owned workspace table', () => {
+  it('checks the recorded conversation root before pruning and leaves an invalid table untouched', () => {
+    const project = uniqueProject()
+    const checkout = project + '-branch'
+    const appState = join(tmpdir(), 'koda-app-state.json')
+    const transcriptDir = join(fakeHome, '.claude', 'projects', checkout.replace(/[^a-zA-Z0-9]/g, '-'))
+    mkdirSync(transcriptDir, { recursive: true })
+    writeFileSync(join(transcriptDir, 'keep.jsonl'), '{}\n')
+    writeFileSync(appState, JSON.stringify({ version: 1, openProjects: [], recentProjects: [project], knownProjects: [project] }))
+    try {
+      saveProjectSessions(project, { version: 3, activeId: 'keep', sessions: [
+        { id: 'keep', cwd: checkout, label: 'Keep', items: [] },
+        { id: 'ghost', cwd: project, label: 'Ghost', items: [] },
+      ] })
+      const file = storePath(project)
+      const disk = JSON.parse(readFileSync(file, 'utf8'))
+      disk.sessions[0].cwd = project
+      const valid = JSON.stringify(disk)
+      disk.workspaceTable.bindings[0].workstreamId = 'unknown'
+      const invalid = JSON.stringify(disk)
+      writeFileSync(file, invalid)
+      pruneGhostSessions()
+      expect(readFileSync(file, 'utf8')).toBe(invalid)
+      writeFileSync(file, valid)
+      pruneGhostSessions()
+      const pruned = JSON.parse(readFileSync(file, 'utf8'))
+      expect(pruned.sessions).toEqual([expect.objectContaining({ id: 'keep', cwd: checkout })])
+      expect(pruned.workspaceTable.bindings.map((b: { sessionId: string }) => b.sessionId)).toEqual(['keep'])
+    } finally {
+      rmSync(appState, { force: true })
+      rmSync(transcriptDir, { recursive: true, force: true })
+    }
+  })
+
+  it('round-trips distinct legacy checkouts and resolves a restored session from the same table in lean reads', () => {
+    const project = uniqueProject()
+    const rows = ['/one', '/two', '/one'].map((cwd, i) => ({ id: 's' + i, label: 'old', cwd, items: [] }))
+    writeFileSync(storePath(project), JSON.stringify({ version: 3, projectPath: project, activeId: null, sessions: rows }))
+    const restored = loadProjectSessions(project)!
+    expect(restored.sessions.map(row => row.cwd)).toEqual(['/one', '/two', '/one'])
+    expect(saveProjectSessions(project, restored)).toBe(true)
+    const disk = JSON.parse(readFileSync(storePath(project), 'utf8'))
+    expect(disk.workspaceTable.workstreams).toHaveLength(2)
+    expect(disk.workspaceTable.bindings[0].conversationRoot).toBe('/one')
+    disk.sessions[0].cwd = '/stale-compatibility-copy'
+    writeFileSync(storePath(project), JSON.stringify(disk))
+    expect(loadProjectSessions(project)?.sessions[0].cwd).toBe('/one')
+    expect(listHotSessions(project).sessions[0]).toMatchObject({ cwd: '/one' })
+    expect(readPersistedSession(project, 's0')?.cwd).toBe('/one')
+    disk.workspaceTable.bindings[0].workstreamId = 'unknown'
+    writeFileSync(storePath(project), JSON.stringify(disk))
+    expect(() => loadProjectSessions(project)).toThrow(/workspace/)
   })
 })
 
@@ -1343,5 +1401,57 @@ describe('resume cursor fallback for rows saved without one', () => {
   it('never overwrites a cursor the driver already reported', () => {
     const row = { id: 's5', cwd: '/tmp/p', items: [{}], resumeCursor: { engine: 'claude', resumable: false, data: {} } }
     expect(withResumeCursorFallback(row)).toBe(row)
+  })
+})
+
+describe('loadProjectSessionsShared', () => {
+  const row = (label: string) => ({ id: 's1', label, cwd: '/one', items: [] })
+  const write = (project: string, label: string) =>
+    writeFileSync(storePath(project), JSON.stringify({ version: 3, projectPath: project, activeId: null, sessions: [row(label)] }))
+
+  it('reuses the parsed store while the file is unchanged', () => {
+    const p = uniqueProject()
+    write(p, 'first')
+    const a = loadProjectSessionsShared(p)
+    expect(a?.sessions[0].label).toBe('first')
+    expect(loadProjectSessionsShared(p)).toBe(a)
+  })
+
+  it('picks up an external rewrite (new size)', () => {
+    const p = uniqueProject()
+    write(p, 'first')
+    expect(loadProjectSessionsShared(p)?.sessions[0].label).toBe('first')
+    write(p, 'a much longer label than before')
+    expect(loadProjectSessionsShared(p)?.sessions[0].label).toBe('a much longer label than before')
+  })
+
+  it('picks up an in-process save immediately, even at the same size', () => {
+    const p = uniqueProject()
+    write(p, 'aaaa')
+    const before = loadProjectSessionsShared(p)!
+    const edited = loadProjectSessions(p)!
+    edited.sessions[0].label = 'bbbb'
+    expect(saveProjectSessions(p, edited)).toBe(true)
+    expect(loadProjectSessionsShared(p)).not.toBe(before)
+    expect(loadProjectSessionsShared(p)?.sessions[0].label).toBe('bbbb')
+  })
+
+  it('hands the mutating loader a fresh copy, so edits never reach the shared one', () => {
+    const p = uniqueProject()
+    write(p, 'first')
+    const shared = loadProjectSessionsShared(p)!
+    const own = loadProjectSessions(p)!
+    own.sessions[0].label = 'scribble'
+    expect(shared.sessions[0].label).toBe('first')
+    expect(loadProjectSessionsShared(p)?.sessions[0].label).toBe('first')
+  })
+
+  it('does not memoize a throw or an absent store', () => {
+    const p = uniqueProject()
+    expect(loadProjectSessionsShared(p)).toBeNull()
+    writeFileSync(storePath(p), '{ not json')
+    expect(() => loadProjectSessionsShared(p)).toThrow()
+    write(p, 'fixed')
+    expect(loadProjectSessionsShared(p)?.sessions[0].label).toBe('fixed')
   })
 })

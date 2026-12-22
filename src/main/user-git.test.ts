@@ -16,6 +16,7 @@ const {
   getCommitGraph,
   getMergedStrays,
   getWorktrees,
+  isInsideWorkTree,
 } = await import('./user-git')
 
 const execFileP = promisify(execFile)
@@ -283,5 +284,14 @@ describe('turn-scoped completion evidence', () => {
     const plain = await mkdtemp(join(dir, 'plain-'))
     expect(await completionGitSnapshot(plain)).toEqual({ kind: 'not-repo' })
     expect(await completionStatusForPaths(plain, ['new.txt'])).toEqual({ kind: 'not-repo' })
+  })
+})
+
+describe('isInsideWorkTree', () => {
+  it('is true in a repo and its subdirs, false outside one', async () => {
+    await mkdir(join(repo, 'sub'), { recursive: true })
+    expect(await isInsideWorkTree(repo)).toBe(true)
+    expect(await isInsideWorkTree(join(repo, 'sub'))).toBe(true)
+    expect(await isInsideWorkTree(await mkdtemp(join(dir, 'plain-')))).toBe(false)
   })
 })

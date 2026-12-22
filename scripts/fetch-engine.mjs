@@ -18,23 +18,17 @@
  *   codex-<triple>.tar.gz, codex-code-mode-host-<triple>.tar.gz → tar of one self-contained binary each
  */
 import { createHash } from 'node:crypto'
-import { mkdir, writeFile, chmod, readFile, rename, rm, readdir } from 'node:fs/promises'
+import { mkdir, writeFile, chmod, readFile, rename, rm } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
-
-const execFileP = promisify(execFile)
+import { CODEX_ASSETS, installCodexRelease } from './codex-release.mjs'
 
 const CLAUDE_BASE = 'https://downloads.claude.ai/claude-code-releases'
 const CODEX_LATEST = 'https://api.github.com/repos/openai/codex/releases/latest'
 // koda platform → codex release triple.
 const CODEX_TRIPLE = { 'darwin-arm64': 'aarch64-apple-darwin' }
-// The CLI and the code-mode helper it spawns from its own directory. Every GPT-5.6 model and GPT-6
-// Astra run `tool_mode: code_mode_only`; without the helper beside the binary Code Mode fails closed
-// and those models have no working shell or file tools.
-const CODEX_ASSETS = ['codex', 'codex-code-mode-host']
+
 
 const PLATFORMS = ['darwin-arm64']
 const VERSION_RE = /^\d+\.\d+\.\d+$/
@@ -105,46 +99,11 @@ async function fetchCodex(platform) {
     return version
   }
 
-  for (const name of CODEX_ASSETS) {
-    const asset = release.assets?.find((a) => a.name === `${name}-${triple}.tar.gz`)
-    // Without a recorded digest there is nothing to verify the download against, so the build stops
-    // rather than bundling an unchecked binary.
-    const expected = asset?.digest?.match(/^sha256:([a-f0-9]{64})$/)?.[1]
-    if (!asset || !expected) throw new Error(`codex ${version} has no verifiable ${name} asset for ${triple}`)
-    await fetchCodexAsset(platform, version, name, asset.browser_download_url, expected)
-  }
+  // A partial refresh must never match a previously installed version marker.
+  await rm(marker, { force: true })
+  await installCodexRelease(release, triple, join(outRoot, platform))
   await writeFile(marker, `${version}\n`)
   return version
-}
-
-async function fetchCodexAsset(platform, version, name, url, expected) {
-  const dest = join(outRoot, platform, name)
-
-  console.log(`↓ ${platform} ${name} ${version}…`)
-  const buf = Buffer.from(await (await fetchOk(url)).arrayBuffer())
-
-  const actual = sha256(buf)
-  if (actual !== expected) {
-    throw new Error(`${name} checksum mismatch for ${platform}: expected ${expected}, got ${actual}`)
-  }
-
-  // Extract the single self-contained binary (`<name>-<triple>`) from the tarball → dest.
-  await mkdir(dirname(dest), { recursive: true })
-  const tarPath = `${dest}.tar.gz`
-  const stage = join(outRoot, platform, `.${name}-stage`)
-  await writeFile(tarPath, buf)
-  await rm(stage, { recursive: true, force: true })
-  await mkdir(stage, { recursive: true })
-  await execFileP('tar', ['-xzf', tarPath, '-C', stage])
-  const entries = await readdir(stage)
-  if (entries.length !== 1) throw new Error(`unexpected ${name} tarball layout for ${platform}: ${entries.join(', ')}`)
-  const tmp = `${dest}.tmp`
-  await rename(join(stage, entries[0]), tmp)
-  await chmod(tmp, 0o755)
-  await rename(tmp, dest)
-  await rm(tarPath, { force: true })
-  await rm(stage, { recursive: true, force: true })
-  console.log(`✓ ${platform} ${name} verified + written → ${dest}`)
 }
 
 const fetched = []

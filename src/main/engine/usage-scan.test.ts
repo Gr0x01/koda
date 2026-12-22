@@ -38,6 +38,7 @@ function claudeRecord(opts: {
   input?: number
   cacheRead?: number
   cacheCreation?: number
+  cacheCreation1h?: number
   output?: number
   timestamp?: string
 }): string {
@@ -53,6 +54,7 @@ function claudeRecord(opts: {
         input_tokens: opts.input ?? 10,
         cache_read_input_tokens: opts.cacheRead ?? 100,
         cache_creation_input_tokens: opts.cacheCreation ?? 5,
+        ...(opts.cacheCreation1h !== undefined ? { cache_creation: { ephemeral_1h_input_tokens: opts.cacheCreation1h } } : {}),
         output_tokens: opts.output ?? 20,
       },
     },
@@ -295,6 +297,21 @@ describe('cache and coverage', () => {
     expect((await scanUsageTranscripts(roots)).buckets[0].origin).toBe('koda')
   })
 
+  it('keeps the 1-hour share of cache writes and splits buckets at each published prompt tier', async () => {
+    const project = join(claudeRoot, '-users-rb-proj')
+    mkdirSync(project)
+    const sizes = [100_000, 100_001, 272_001]
+    writeFileSync(
+      join(project, 'a.jsonl'),
+      sizes
+        .map((size, i) => claudeRecord({ messageId: `m${i}`, requestId: `r${i}`, input: 0, cacheRead: size - 50, cacheCreation: 50, cacheCreation1h: 30 }))
+        .join('\n') + '\n',
+    )
+    const { buckets } = await scanUsageTranscripts(roots)
+    expect(buckets.map((b) => b.promptTier).sort((a, b) => a! - b!)).toEqual([0, 100_000, 272_000])
+    for (const b of buckets) expect(b).toMatchObject({ cacheCreation: 50, cacheCreation1h: 30 })
+  })
+
   it('carries the Koda session registry across a cache format change', async () => {
     writeFileSync(
       join(dir, 'koda-usage-scan.json'),
@@ -309,7 +326,7 @@ describe('cache and coverage', () => {
   it('keeps an aged registry id while a transcript still uses it, and prunes it once none does', async () => {
     writeFileSync(
       join(dir, 'koda-usage-scan.json'),
-      JSON.stringify({ version: 3, knownClaudeSessions: { 'aged-koda': '2020-01-01', 'aged-gone': '2020-01-01' }, files: {} }),
+      JSON.stringify({ version: 4, knownClaudeSessions: { 'aged-koda': '2020-01-01', 'aged-gone': '2020-01-01' }, files: {} }),
     )
     const project = join(claudeRoot, '-users-rb-proj')
     mkdirSync(project)
@@ -337,7 +354,7 @@ describe('cache and coverage', () => {
     const summary = await scanUsageTranscripts(roots)
     expect(summary.buckets).toHaveLength(1)
     const rewritten = JSON.parse(readFileSync(join(dir, 'koda-usage-scan.json'), 'utf8'))
-    expect(rewritten.version).toBe(3)
+    expect(rewritten.version).toBe(4)
     expect(rewritten.files['/old/file.jsonl']).toBeUndefined()
   })
 

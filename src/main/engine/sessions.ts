@@ -1,3 +1,4 @@
+import { asWorkspaceRoot, SessionRootRegistry, type WorkspaceRoot } from '../workspace/coordinator'
 /**
  * Owns the live engine sessions and routes their normalized events to the
  * renderer. The adapter stays Electron-free (testable); this is the thin
@@ -12,7 +13,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { basename, relative, sep } from 'node:path'
+import { basename, isAbsolute, relative, sep } from 'node:path'
 import { app, BrowserWindow } from 'electron'
 import { IpcChannels } from '@shared/channels'
 import {
@@ -60,14 +61,15 @@ import { engineProfile } from './profile'
 import { startClaudeSession, type EngineSession, type SessionOpts, type TurnImage } from './adapter'
 import { codexThreadId, startCodexSession } from './codex-driver'
 import { codexSkillConfig, ensureCodexHome, reconcileCodexAuth } from './codex-home'
-import { assembleGuardrailText, kodaPlaybooksExpected, resolveDeepReviewPlugin, resolveStagingPack } from './pack'
+import { assembleGuardrailText, kodaPlaybooksExpected, resolveDeepReviewPlugin } from './pack'
 import { getCodexAuthStatus, listCodexModels } from './codex-auth'
 import { askCodexSideQuestion, askSideQuestion, type SideQuestionHandle } from './side-question'
 import { WorkflowWatcher } from './workflow-watch'
-import { loadRateLimits, loadUsageHistory, recordTurnUsage, replaceRateLimits } from './usage-history'
+import { loadRateLimits, loadUsageHistory, recordApiTokens, recordTurnUsage, replaceRateLimits } from './usage-history'
 import {
   commitPaths,
   detectRepo,
+  isInsideWorkTree,
   diffTextOf,
   getStatus,
   type ChangeEvidence,
@@ -88,15 +90,12 @@ import {
 } from '../completion-state'
 import {
   browseDir,
-  containedReal,
   createProjectFile,
-  docExcerpt,
-  listProjectDocs,
+  listProjectDocsWithExcerpts,
   readProjectFile,
   readProjectImage,
   writeProjectFile,
 } from '../fs-browse'
-import { installApp, startApp, stopApp, appStatus, projectHasMiniApp } from '../mini-apps'
 import {
   createDocument,
   createInteractiveDocument,
@@ -170,7 +169,6 @@ import {
   loadLastPosture,
   saveLastPosture,
   loadCritiquePass,
-  loadMiniAppsEnabled,
   loadSessionAgentRole,
   loadSuggestVersionMessage,
   loadTextGenerationModel,
@@ -186,7 +184,7 @@ import {
 import { startDevServer, captureWindowPreview, showStaticPreview, getSessionPreview, clearSessionPreview } from '../preview'
 import { showTerminal } from '../terminal'
 import { stopLanForward, stopAllLanForwards } from '../lan-forward'
-import { stopAllStaticPreviewServers, stopStaticPreviewServer } from '../static-preview-server'
+import { phonePreviewRevision, stopAllStaticPreviewServers, stopStaticPreviewServer } from '../static-preview-server'
 import { governProbe, type GovernedProbe } from '../probe-governor'
 import {
   archiveSession,
@@ -195,6 +193,8 @@ import {
   engineConversationMtime,
   readEngineConversationReplay,
   loadProjectSessions,
+  loadProjectSessionsShared,
+  loadArchivedMetaBeforeMaintenance,
   readPersistedSession,
   saveProjectSessions,
   knownProjectPaths,
@@ -255,6 +255,12 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  *  --resume keeps the original request in context, so "continue" is enough to pick it back up. */
 const BROKER_RESUME_NUDGE =
   "Koda's connection to its tools dropped for a moment and is now restored — any tool errors just above were from that, not real failures. Please pick up where you left off and finish what I was asking."
+
+/** An in-memory comparison of the credential actually injected and the currently selected one.
+ *  Undefined means subscription; a digest distinguishes key replacement without retaining the secret. */
+function apiKeyFingerprint(key: string | null): string | undefined {
+  return key === null ? undefined : createHash('sha256').update(key).digest('hex')
+}
 
 /** Hash exact remote send material incrementally. The accepted-attempt ledger retains only this fixed
  * digest, never a second text/base64 copy, while still making field boundaries and attachment order
@@ -401,7 +407,7 @@ export class EngineSessionManager {
   private readonly sessionGenerations = new Map<string, symbol>()
   /** sessionId → project dir. Outlives the session handle (kept until dispose) so
    *  recovery works even after the engine crashes — exactly when it's needed most. */
-  private readonly projectDirs = new Map<string, string>()
+  private readonly sessionRoots = new SessionRootRegistry()
   /** Project dirs whose safety store is already initialized (ensureRepo is idempotent but
    *  not free; run it once per dir, not once per turn). */
   private readonly ensured = new Set<string>()
@@ -558,13 +564,16 @@ export class EngineSessionManager {
    *  in setSessionModelEffort() (a later pick, WITHOUT respawning). Diverges from `spawnedWith` exactly
    *  when a pick has landed but no respawn has happened yet — sendTurn reconciles the two. */
   private readonly sessionModelEffort = new Map<string, { model?: string; effort?: string }>()
-  /** A session's ACTUAL live child — the exact (model, effort, engine) triple it was spawned with. Set
-   *  only where the child is really launched (start()), so it can't drift from the process. Compared
-   *  against the intent (sessionModelEffort + sessionEngines) in sendTurn: any mismatch means the live
-   *  engine is on the wrong model, so respawn before the turn goes out. This is "verify, don't trust" —
-   *  it replaces a hand-set stale flag, so no spawn path can forget to mark a change (or a wrong first
-   *  spawn) as needing reconciliation. Cleared in dispose(). */
-  private readonly spawnedWith = new Map<string, { model?: string; effort?: string; engineId: EngineId }>()
+  /** Actual live child posture, including the credential supplied at spawn. A settings change or
+   *  expired fallback cannot change an already-running engine's credentials; sendTurn reconciles
+   *  before handing it another message. Keep only a non-persisted fingerprint, never the key here.
+   *  Cleared in dispose(). */
+  private readonly spawnedWith = new Map<string, {
+    model?: string
+    effort?: string
+    engineId: EngineId
+    apiKeyFingerprint?: string
+  }>()
   /** The model each session's engine REPORTED running (SessionStarted) — ground truth for showing what
    *  a "Default" pick resolved to. Cleared on engine switch (the old engine's model isn't the new
    *  engine's default); the desktop store keeps its own copy (activeModel), this one feeds the phone. */
@@ -696,41 +705,18 @@ export class EngineSessionManager {
       // Pop the terminal shelf for the user (open_terminal) — the "advanced: the human can" escape hatch
       // for the rare command the agent can't run itself (sudo, an interactive login). Staged, never run.
       (sessionId, command) => this.openTerminal(sessionId, command),
-      // Mini-app lifecycle verbs (mini-apps-plan.md): session → project → contained app dir here; the
-      // supervisor (mini-apps.ts) is session-unaware and owns the processes. Only advertised when the
-      // mini-apps dogfood flag is on (register() below reads it).
-      {
-        install: async (sessionId, path) => {
-          const { dir, projectPath } = this.appTarget(sessionId, path)
-          return installApp(dir, projectPath)
-        },
-        start: async (sessionId, path) => {
-          const { dir, projectPath } = this.appTarget(sessionId, path)
-          // Deliberately NOT returning the port: a number in the transcript is a copy of the port the
-          // agent can never invalidate, and a later restart moves it silently. The url is valid now;
-          // app_status re-reads it.
-          const { url } = await startApp(dir, projectPath)
-          return { started: true, url }
-        },
-        stop: async (sessionId, path) => {
-          const { dir } = this.appTarget(sessionId, path)
-          await stopApp(dir)
-          return { stopped: true }
-        },
-        status: async (sessionId) => appStatus(this.projectPathFor(sessionId)),
-      },
       // "Keep this as a document" (document-workspace.md, the magic layer §1) — the user asked for the
       // conversation to become a document, so the agent writes it through Koda's own creation path.
       // The sessionId is the point: it becomes the document's `source:` provenance, and it is the one
       // field the agent could never supply itself. No window required — a phone-driven session may keep
-      // a document too, so this resolves the root the same way the mini-app verbs do.
+      // a document too, so this resolves the root without needing a window.
       (sessionId, args) => keepDocument(this.projectPathFor(sessionId), args, sessionId),
       // Explicit presentation is Koda-owned and engine-neutral. The broker only validates/routes; the
       // manager resolves session → workspace and broadcasts the portable receipt to every head.
       (sessionId, args) => this.presentFile(sessionId, args),
       // Star/unstar (typed-documents plan, Slice 0 decision 3): the shelf is project state owned by
       // main, so the agent runs the SAME command the Library and Stage bar run. The manager's only job
-      // is session → project root, exactly like the mini-app verbs; no window is required, so a
+      // is session → project root; no window is required, so a
       // phone-driven session can shelve a document too.
       (sessionId, args) => starDocument(this.projectPathFor(sessionId), args),
       // Create a document (typed-documents plan, Slice 1). Session → project root, exactly like the
@@ -745,7 +731,7 @@ export class EngineSessionManager {
     this.gate.setDefaultMode(loadApprovalMode())
     // Seed whether the agent may start the preview server without a confirm (Settings → previewAutoStart).
     this.gate.setPreviewAutoStart(loadPreviewAutoStart())
-    // projectDirs are repopulated lazily per window when it loads its project's sessions
+    // session roots are repopulated lazily per window when it loads its project's sessions
     // (loadProjectSessions) — there's no global blob to read at construction time anymore (v2).
 
     // Plan gauge: seed it shortly after boot (the disk-restored windows show meanwhile), then keep it
@@ -798,10 +784,16 @@ export class EngineSessionManager {
     requireRealAccountAccess()
     const requestedSessionId = opts.sessionId
     const engineId = opts.engineId ?? (requestedSessionId ? this.sessionEngines.get(requestedSessionId) : undefined) ?? 'claude'
-    // A fresh session runs in its OWNING window's project (one-project-per-window); a resumed session
-    // passes its stored cwd explicitly. Fall back to process.cwd() only if neither is known.
-    const cwd =
-      opts.cwd ?? (opts.ownerWindowId != null ? projectPathForWindow(opts.ownerWindowId) : undefined) ?? process.cwd()
+    const windowRoot = opts.ownerWindowId != null ? projectPathForWindow(opts.ownerWindowId) : undefined
+    if (opts.ownerWindowId != null && !windowRoot) throw new Error('No project is open in this window.')
+    const known = requestedSessionId ? this.sessionRoots.get(requestedSessionId) : undefined
+    if (known && windowRoot && String(known.projectRoot) !== windowRoot)
+      throw new Error('That session does not belong to this window.')
+    const cwd = opts.cwd ?? known?.workspaceRoot ?? windowRoot
+    if (!cwd) throw new Error('No workspace is available for this session.')
+    asWorkspaceRoot(cwd)
+    const project = windowRoot ?? known?.projectRoot ?? cwd
+    if (known && String(known.workspaceRoot) !== cwd) throw new Error('This session already belongs to another workspace.')
     const sessionId = requestedSessionId ?? randomUUID()
     let replacementClaim = opts.processReplacementClaim
     let ownsReplacementClaim = false
@@ -880,21 +872,13 @@ export class EngineSessionManager {
     // (dispose above cleared any prior entry; set the current intent now).
     this.sessionModelEffort.set(sessionId, { model: opts.model, effort: opts.effort })
     this.sessionEngines.set(sessionId, engineId)
-    // Ground truth for reconciliation: this is exactly what the child is about to launch with, so a later
-    // turn can tell whether the live engine still matches the (possibly since-changed) intent above.
-    this.spawnedWith.set(sessionId, { model: opts.model, effort: opts.effort, engineId })
     // A resumed session (restart-reattach or the phone's resume-old) is never on its first turn — its
     // title, if any, belongs to the original conversation. Mark it so headless first-turn titling never
     // recomputes a label from a mid-conversation follow-up. (Fresh sessions title on their first turn.)
     if (resumeCursor?.resumable) this.remoteTitled.add(sessionId)
-    // Codex omits the `approve` tool (native approvals); both get the capability tools. The mini-app
-    // lifecycle verbs ride the dogfood flag (read per session start — seam ② of the release gate).
-    const miniAppsWired = loadMiniAppsEnabled()
+    // Codex omits the `approve` tool (native approvals); both get the capability tools.
     const pwWired = playwrightWired()
-    const bundledPlaybooksExpected = kodaPlaybooksExpected(cwd, {
-      includeBrowser: pwWired,
-      includeGated: miniAppsWired,
-    })
+    const bundledPlaybooksExpected = kodaPlaybooksExpected(cwd, { includeBrowser: pwWired })
     // Resolve Claude's optional gallery delivery once and use that same answer for both argv and the
     // expected-vs-observed attestation. Codex always gets its Koda plugin's code-review playbook when
     // isolated-home setup succeeds; a setup failure should therefore read degraded, never disabled.
@@ -903,7 +887,6 @@ export class EngineSessionManager {
     const codexPlaybooksExpected = true
     await this.broker.register(sessionId, {
       includeApprove: engineCapabilities(engineId).approvals === 'broker',
-      includeMiniApps: miniAppsWired,
     })
     // An engine that carries Plan mode as turn text (Codex) has no read-only mode of its own, so the
     // gate becomes the fence for it. Set from the capability, and cleared for an engine that enforces
@@ -924,7 +907,7 @@ export class EngineSessionManager {
     // reaches Codex through developerInstructions plus its isolated native skills plugin.
     if (engineId === 'codex') {
       const token = this.broker.tokenFor(sessionId)
-      // One-time (per app version) setup of Codex's isolated home: seed the login + install Koda's
+      // One-time (per app version) setup of Codex's isolated home: create it + install Koda's
       // bundled skills/subagents plugin. Single-flight + fail-soft — a setup failure never blocks the
       // session (skills are additive). CODEX_HOME itself is applied per-spawn in buildEngineEnv.
       await ensureCodexHome({
@@ -934,7 +917,7 @@ export class EngineSessionManager {
       assertReplacementCurrent()
       // Billing: in API mode, write the OpenAI key into the isolated home (Codex ignores the env key for
       // auth); in subscription mode, restore the ChatGPT login. Read live so a mode change applies next
-      // session. Runs after ensureCodexHome (which seeds the login) and before the spawn's auth probes.
+      // session. Runs after ensureCodexHome and before the spawn's auth probes.
       const codexApiKey = this.effectiveApiKey('codex')
       await reconcileCodexAuth({ resourcesPath: this.resourcesPath, apiKey: codexApiKey })
       assertReplacementCurrent()
@@ -944,6 +927,10 @@ export class EngineSessionManager {
           {
             sessionId,
             cwd,
+            onApiUsage: (usage) => {
+              if (this.sessionGenerations.get(sessionId) === processGeneration)
+                recordApiTokens('codex', usage)
+            },
             decide: (sid, req, signal) => this.gate.decide(sid, req, signal),
             // The SAME compact constitution, routes, and project card Claude gets, delivered as additive
             // developerInstructions. brokerWired: true — the Codex path always attaches the broker
@@ -954,11 +941,6 @@ export class EngineSessionManager {
                 cwd,
                 resourcesPath: this.resourcesPath,
                 brokerWired: true,
-                miniAppProject: projectHasMiniApp(cwd),
-                // Same condition ensureCodexHome used to materialize the staging skills into the
-                // Codex plugin, so the app-ask routing rule never names a skill that isn't installed.
-                miniAppsWired:
-                  miniAppsWired && !!resolveStagingPack({ resourcesPath: this.resourcesPath }),
                 critiqueOn: loadCritiquePass(),
                 orchestratorSession,
                 engine: 'codex',
@@ -969,10 +951,7 @@ export class EngineSessionManager {
             // The gate judges a running turn by the mode that turn was steered with. Released at
             // TurnComplete in forward(), and on a process exit by the gate itself.
             onTurnSteered: (mode) => this.gate.pinTurnMode(sessionId, mode),
-            skillConfig: codexSkillConfig(cwd, app.getVersion(), {
-              playwrightWired: pwWired,
-              miniAppsWired,
-            }),
+            skillConfig: codexSkillConfig(cwd, app.getVersion(), { playwrightWired: pwWired }),
             playbooksExpected: codexPlaybooksExpected,
             model: opts.model,
             effort: opts.effort,
@@ -1001,7 +980,8 @@ export class EngineSessionManager {
           throw error
         }
         this.sessions.set(session.id, session)
-        this.projectDirs.set(session.id, cwd)
+        this.spawnedWith.set(session.id, { model: opts.model, effort: opts.effort, engineId })
+        this.sessionRoots.remember(session.id, cwd, project)
         this.lastActivityAt.set(session.id, Date.now())
         return { sessionId: session.id, cwd }
       } catch (err) {
@@ -1023,13 +1003,6 @@ export class EngineSessionManager {
       // applies to the next session/reattach without a restart.
       const apiKey = this.effectiveApiKey()
       const inject = token ? { [BROKER_TOKEN_ENV]: token } : undefined
-      // The staging pack (built-but-unshipped skills like create-mini-app) rides only when the
-      // mini-apps dogfood flag is on — that's how a normal release ships without the half-built
-      // skill. Resolved once: the same answer wires the --plugin-dir AND the pack's app-ask routing
-      // rule, so the rule can never name a skill that didn't load.
-      const stagingPackDir = miniAppsWired
-        ? (resolveStagingPack({ resourcesPath: this.resourcesPath })?.dir ?? null)
-        : null
       const sessionOpts: SessionOpts = {
         sessionId,
         cwd,
@@ -1048,21 +1021,14 @@ export class EngineSessionManager {
           ...playwrightDisallowedTools(),
           ...projectSkillCollisionNames(cwd).map((name) => `Skill(${name})`),
         ],
-        // Faced project → the pack's summon-pill rule assembles (the agent learns Koda's "Ask or fix
-        // this app" pill is claimable over the face bridge instead of designing around it blind).
-        miniAppProject: projectHasMiniApp(cwd),
-        miniAppsWired: stagingPackDir !== null,
         critiqueOn: loadCritiquePass(),
         orchestratorSession,
         // Koda-managed global skills the user turned on in the gallery (null when none active), the
-        // standalone Deep Review plugin, plus the staging pack when the dogfood flag is on.
+        // standalone Deep Review plugin.
         extraPluginDirs: [
           globalSkillsPlugin,
           resolveDeepReviewPlugin({ resourcesPath: this.resourcesPath })?.dir ?? null,
-          stagingPackDir,
-        ].filter(
-          (d): d is string => d !== null,
-        ),
+        ].filter((d): d is string => d !== null),
         planMode: opts.planMode,
         model: opts.model,
         effort: opts.effort,
@@ -1072,13 +1038,13 @@ export class EngineSessionManager {
           apiKey || inject
             ? { ...(apiKey ? { apiMode: true, apiKey } : {}), ...(inject ? { inject } : {}) }
             : undefined,
-        // Drop the live handle + tear the broker down when the child exits (any cause). projectDirs
+        // Drop the live handle + tear the broker down when the child exits (any cause). session roots
         // is NOT cleared here — recovery must survive a crash (cleared only on explicit dispose).
         onClose: (id) => this.handleClose(id, processGeneration),
       }
       assertReplacementCurrent()
       const session = startClaudeSession(
-        (e) => this.forwardProcessEvent(e, processGeneration),
+        (e) => this.forwardProcessEvent(e, processGeneration, apiKey != null),
         sessionOpts,
       )
       try {
@@ -1088,7 +1054,11 @@ export class EngineSessionManager {
         throw error
       }
       this.sessions.set(session.id, session)
-      this.projectDirs.set(session.id, cwd)
+      this.spawnedWith.set(session.id, {
+        model: opts.model, effort: opts.effort, engineId,
+        apiKeyFingerprint: apiKeyFingerprint(apiKey),
+      })
+      this.sessionRoots.remember(session.id, cwd, project)
       this.lastActivityAt.set(session.id, Date.now())
       return { sessionId: session.id, cwd }
     } catch (err) {
@@ -1209,8 +1179,17 @@ export class EngineSessionManager {
     if (claimsAdmission) {
       if (this.processReplacements.has(sessionId))
         throw new Error('This session is changing settings. Let that finish before sending another message.')
-      if (this.working.has(sessionId) || this.turnAdmissions.has(sessionId))
+      if (this.working.has(sessionId) || this.turnAdmissions.has(sessionId)) {
+        log.warn('engine', 'turn admission rejected while busy', {
+          sessionId,
+          working: this.working.has(sessionId),
+          preparing: this.turnAdmissions.has(sessionId),
+          accepted: this.acceptedTurns.has(sessionId),
+          workingForMs: this.workingForMs(sessionId),
+          quietForMs: this.quietForMs(sessionId),
+        })
         throw new Error('A turn is already running. Let it finish or stop it before sending another message.')
+      }
       // Stop clears `working` immediately so the user gets their session back, which means `working`
       // alone no longer covers the gap between the interrupt going out and the engine actually aborting.
       // A turn admitted inside that gap would be a second top-level turn on a child still unwinding the
@@ -1239,376 +1218,404 @@ export class EngineSessionManager {
       throw new Error('This turn was stopped before it reached the engine.')
     }
     // Invariant enforced here, at the one point every turn (local AND remote) funnels through: the live
-    // engine must be running the session's INTENDED model/effort/engine before the turn goes out. The
-    // engine can't switch these on a live -p process, so if what we actually spawned with has drifted from
-    // the intent — a pick that landed after spawn (the desktop reattaches lazily; a phone turn arrives here
+    // engine must be running the session's INTENDED model/effort/engine and billing credential before
+    // the turn goes out. The engine can't switch these on a live -p process, so if what we actually
+    // spawned with has drifted from the intent — a pick that landed after spawn (the desktop reattaches lazily; a phone turn arrives here
     // directly), or a first spawn that never carried the pick — respawn on the intent first. Comparison,
     // not a remembered flag: `spawnedWith` is set only where the child truly launches, so no spawn path can
     // forget to mark a change. The admission guard above runs before drift correction and `working`, so a
     // stale head cannot respawn away an in-flight turn or strand an approval.
-    const cwd = this.projectDirs.get(sessionId)
-    let session: EngineSession
+    const cwd = this.sessionRoots.get(sessionId)?.workspaceRoot
+    let engineAccepted = false
     try {
-      this.claimProjectMutationScopeTurn(sessionId, internal)
-      if (cwd && this.sessions.has(sessionId) && this.spawnDrifted(sessionId)) {
-        const { model, effort } = this.sessionModelEffort.get(sessionId) ?? {}
-        const engineId = this.sessionEngines.get(sessionId) ?? 'claude'
-        // Keep actual spawn truth unchanged until start() launches the replacement. The admission claim
-        // above survives that method's internal dispose and keeps another head out of the await gap.
-        // Hand the live cursor back and let the driver decide: before the first turn there is nothing to
-        // reattach to, so it spawns clean under the same id instead of racing the engine's own init.
-        await this.start({
-          sessionId,
-          cwd,
-          model,
-          effort,
-          engineId,
-          planMode: this.gate.getSessionMode(sessionId) === 'plan',
-          turnAdmissionClaim: admission,
-        })
+      let session: EngineSession
+      try {
+        this.claimProjectMutationScopeTurn(sessionId, internal)
+        if (cwd && this.sessions.has(sessionId) && this.spawnDrifted(sessionId)) {
+          if (this.billingDrifted(sessionId) && [...this.sideQuestions.keys()].some((key) => key.startsWith(`${sessionId}:`)))
+            throw new Error('A side question is still running. Let it finish or dismiss it before changing billing.')
+          const { model, effort } = this.sessionModelEffort.get(sessionId) ?? {}
+          const engineId = this.sessionEngines.get(sessionId) ?? 'claude'
+          // Keep actual spawn truth unchanged until start() launches the replacement. The admission claim
+          // above survives that method's internal dispose and keeps another head out of the await gap.
+          // Hand the live cursor back and let the driver decide: before the first turn there is nothing to
+          // reattach to, so it spawns clean under the same id instead of racing the engine's own init.
+          await this.start({
+            sessionId,
+            cwd,
+            model,
+            effort,
+            engineId,
+            planMode: this.gate.getSessionMode(sessionId) === 'plan',
+            turnAdmissionClaim: admission,
+          })
+        }
+        session = this.require(sessionId)
+        if (internal.compact && !session.compact)
+          throw new Error('This engine cannot compact a conversation on request.')
+        // start() awaits broker/driver setup. Even though public posture mutations are locked out during
+        // that gap, verify the replacement still matches current intent before converting the admission
+        // claim into `working`; an internal or future intent writer must never send on the wrong child.
+        if (this.spawnDrifted(sessionId))
+          throw new Error('The session settings changed while its engine was starting. Try sending again.')
+        throwIfAdmissionCancelled()
+      } catch (error) {
+        releaseAdmission()
+        throw error
       }
-      session = this.require(sessionId)
-      if (internal.compact && !session.compact)
-        throw new Error('This engine cannot compact a conversation on request.')
-      // start() awaits broker/driver setup. Even though public posture mutations are locked out during
-      // that gap, verify the replacement still matches current intent before converting the admission
-      // claim into `working`; an internal or future intent writer must never send on the wrong child.
-      if (this.spawnDrifted(sessionId))
-        throw new Error('The session settings changed while its engine was starting. Try sending again.')
-      throwIfAdmissionCancelled()
-    } catch (error) {
-      releaseAdmission()
-      throw error
-    }
-    this.markWorking(sessionId)
-    workingClaimed = true
-    const continuedBoundary = internal.logicalContinuation
-      ? this.completionTurns.get(sessionId)
-      : undefined
-    const continuingLogicalTurn = !!continuedBoundary && continuedBoundary.cwd === cwd
-    // A background delegate can keep turn A's completion boundary open after its parent ends. A
-    // follow-up is a distinct engine/transcript turn, but the session's one completion slot must retain
-    // A's earlier tree until every writer it owns settles; replacing it with turn B's checkpoint would
-    // leave the delegate's earlier writes outside the eventual attribution window.
-    const retainedDelegationBoundary =
-      !continuingLogicalTurn && this.hasOwnedDelegation(sessionId)
+      this.markWorking(sessionId)
+      workingClaimed = true
+      const continuedBoundary = internal.logicalContinuation
         ? this.completionTurns.get(sessionId)
         : undefined
-    // A scheduler scope spans a whole engine turn without holding checkpointChains. Starting any OTHER
-    // turn in that tree marks the tidy's eventual completion attribution ambiguous before the new turn
-    // reaches a tool. No live-tree rollback is ever authorized from this signal.
-    if (cwd) {
-      const root = realpathOrSelf(cwd)
-      for (const scope of this.projectMutationScopes) {
-        if (scope.sessionId !== sessionId && realpathOrSelf(scope.cwd) === root) scope.ambiguous = true
-      }
-    }
-    // Concurrent turns in one working tree make path ownership ambiguous. Mark both sides now so the
-    // scheduler can see it; neither side badges the user for it. Each turn still claims what changed
-    // in its own window, so a shared file lands in both groups and Changes names the other toucher.
-    let overlappingWriters = this.completionOverlaps.delete(sessionId)
-    if (cwd) {
-      for (const otherId of this.working) {
-        if (otherId === sessionId || this.projectDirs.get(otherId) !== cwd) continue
-        const turn = this.completionTurns.get(otherId)
-        if (turn) turn.overlappingWriters = true
-        else this.completionOverlaps.add(otherId)
-        overlappingWriters = true
-      }
-    }
-    const retainedCompletionBoundary = continuedBoundary ?? retainedDelegationBoundary
-    if (retainedCompletionBoundary && overlappingWriters)
-      retainedCompletionBoundary.overlappingWriters = true
-    this.lastActivityAt.set(sessionId, Date.now()) // float this session to the top of the launcher
-    if (!continuingLogicalTurn) {
-      // Existing tabs stay in the retained workbench; reconnect catch-up just stops treating the
-      // previous turn's replaceable presentation intent as current.
-      this.stageReceipts.delete(sessionId)
-      this.turnReplies.delete(sessionId) // fresh turn, fresh reply accumulator (lastAssistantReply)
-    }
-    this.noteEngineActivity(sessionId) // feeds the dream scheduler's quiet clock (dream turns excluded)
-    // Split attachment provenance before recording the user turn. Exact bytes are live send material,
-    // not ordinary transcript history: successful replay keeps only media type/name. A bounded copy is
-    // promoted into replay solely when this attempt fails and the phone must be able to retry it.
-    const docs = images?.filter((i) => !i.mediaType.startsWith('image/')) ?? []
-    const inline = images?.filter((i) => i.mediaType.startsWith('image/'))
-    const hadImages = !!inline?.length
-    const hadAttachments = !!images?.length
-    const attachmentProvenance: AttachmentProvenance[] | undefined = images?.length
-      ? images.map(({ mediaType, name }) => ({ mediaType, ...(name ? { name } : {}) }))
-      : undefined
-    const logicalAlreadyRecorded =
-      !!internal.clientTurnId &&
-      this.remoteEventLog
-        .get(sessionId)
-        ?.some(
-          (entry) =>
-            entry.type === 'RemoteUserTurn' && entry.clientTurnId === internal.clientTurnId,
-        ) === true
-    const previousRemotePayload = this.remoteTurnPayloads.get(sessionId)
-    let remoteReplaySeqForAttempt: number | undefined
-    let userTurnPublished = false
-    const publishUserTurn = (): void => {
-      if (
-        userTurnPublished ||
-        internal.compact ||
-        internal.logicalContinuation ||
-        continuingLogicalTurn ||
-        !this.remoteAttached.has(sessionId)
-      )
-        return
-      userTurnPublished = true
-      // Engine events never echo the human prompt, so replay owns this row. Remote-origin rows wait
-      // until the driver accepts the turn: a stopped/preflight-failed retry cannot supersede the prior
-      // durable failure or leak an un-retractable user bubble to the desktop owner.
-      const replayTurn = this.recordRemoteEntry({
-        type: 'RemoteUserTurn',
-        sessionId,
-        // Keep the exact prompt. `(image)` is a legacy display sentinel, not safe retry text.
-        text,
-        ...(internal.clientTurnId ? { clientTurnId: internal.clientTurnId } : {}),
-        hadAttachments,
-        ...(attachmentProvenance?.length ? { attachments: attachmentProvenance } : {}),
-        hadImages,
-      })
-      remoteReplaySeqForAttempt = replayTurn.replaySeq
-      try {
-        const owner = contextForSession(sessionId)
-        if (owner) {
-          // A remote turn needs its missing user bubble appended. A local turn already has an optimistic
-          // bubble, but it still needs the replay identity stamped so a later adoption recognizes it as
-          // the same turn. The renderer distinguishes those two cases with `append`.
-          const win = owner.win
-          if (win && !win.isDestroyed())
-            win.webContents.send(IpcChannels.sessionRemoteUserTurn, {
-              sessionId,
-              text,
-              ...(internal.clientTurnId ? { clientTurnId: internal.clientTurnId } : {}),
-              hadAttachments,
-              ...(attachmentProvenance?.length ? { attachments: attachmentProvenance } : {}),
-              hadImages,
-              ...(inline?.length ? { images: inline } : {}),
-              replaySeq: replayTurn.replaySeq,
-              append: origin === 'remote' && !logicalAlreadyRecorded,
-            })
-        } else if (origin === 'remote' && cwd) {
-          // Still windowless — no renderer to name it. Title on the engine turn path (instant first-words
-          // title, then the selected generated-text writer), persisted into the store the phone reads from.
-          this.titleRemoteSession(sessionId, cwd, text)
+      const continuingLogicalTurn = !!continuedBoundary && continuedBoundary.cwd === cwd
+      // A background delegate can keep turn A's completion boundary open after its parent ends. A
+      // follow-up is a distinct engine/transcript turn, but the session's one completion slot must retain
+      // A's earlier tree until every writer it owns settles; replacing it with turn B's checkpoint would
+      // leave the delegate's earlier writes outside the eventual attribution window.
+      const retainedDelegationBoundary =
+        !continuingLogicalTurn && this.hasOwnedDelegation(sessionId)
+          ? this.completionTurns.get(sessionId)
+          : undefined
+      // A scheduler scope spans a whole engine turn without holding checkpointChains. Starting any OTHER
+      // turn in that tree marks the tidy's eventual completion attribution ambiguous before the new turn
+      // reaches a tool. No live-tree rollback is ever authorized from this signal.
+      if (cwd) {
+        const root = realpathOrSelf(cwd)
+        for (const scope of this.projectMutationScopes) {
+          if (scope.sessionId !== sessionId && realpathOrSelf(scope.cwd) === root) scope.ambiguous = true
         }
-      } catch (error) {
-        // The engine already owns this turn. A renderer-close race or best-effort title write must not
-        // turn a successful driver acceptance into a rejected receipt or clear canonical liveness.
-        log.warn(
-          'remote',
-          'accepted user turn could not be published to its owner',
-          error instanceof Error ? error.message : error,
+      }
+      // Concurrent turns in one working tree make path ownership ambiguous. Mark both sides now so the
+      // scheduler can see it; neither side badges the user for it. Each turn still claims what changed
+      // in its own window, so a shared file lands in both groups and Changes names the other toucher.
+      let overlappingWriters = this.completionOverlaps.delete(sessionId)
+      if (cwd) {
+        for (const otherId of this.working) {
+          if (otherId === sessionId || this.sessionRoots.get(otherId)?.workspaceRoot !== cwd) continue
+          const turn = this.completionTurns.get(otherId)
+          if (turn) turn.overlappingWriters = true
+          else this.completionOverlaps.add(otherId)
+          overlappingWriters = true
+        }
+      }
+      const retainedCompletionBoundary = continuedBoundary ?? retainedDelegationBoundary
+      if (retainedCompletionBoundary && overlappingWriters)
+        retainedCompletionBoundary.overlappingWriters = true
+      this.lastActivityAt.set(sessionId, Date.now()) // float this session to the top of the launcher
+      if (!continuingLogicalTurn) {
+        // Existing tabs stay in the retained workbench; reconnect catch-up just stops treating the
+        // previous turn's replaceable presentation intent as current.
+        this.stageReceipts.delete(sessionId)
+        this.turnReplies.delete(sessionId) // fresh turn, fresh reply accumulator (lastAssistantReply)
+      }
+      this.noteEngineActivity(sessionId) // feeds the dream scheduler's quiet clock (dream turns excluded)
+      // Split attachment provenance before recording the user turn. Exact bytes are live send material,
+      // not ordinary transcript history: successful replay keeps only media type/name. A bounded copy is
+      // promoted into replay solely when this attempt fails and the phone must be able to retry it.
+      const docs = images?.filter((i) => !i.mediaType.startsWith('image/')) ?? []
+      const inline = images?.filter((i) => i.mediaType.startsWith('image/'))
+      const hadImages = !!inline?.length
+      const hadAttachments = !!images?.length
+      const attachmentProvenance: AttachmentProvenance[] | undefined = images?.length
+        ? images.map(({ mediaType, name }) => ({ mediaType, ...(name ? { name } : {}) }))
+        : undefined
+      const logicalAlreadyRecorded =
+        !!internal.clientTurnId &&
+        this.remoteEventLog
+          .get(sessionId)
+          ?.some(
+            (entry) =>
+              entry.type === 'RemoteUserTurn' && entry.clientTurnId === internal.clientTurnId,
+          ) === true
+      const previousRemotePayload = this.remoteTurnPayloads.get(sessionId)
+      let remoteReplaySeqForAttempt: number | undefined
+      let userTurnPublished = false
+      const publishUserTurn = (): void => {
+        if (
+          userTurnPublished ||
+          internal.compact ||
+          internal.logicalContinuation ||
+          continuingLogicalTurn ||
+          !this.remoteAttached.has(sessionId)
         )
+          return
+        userTurnPublished = true
+        // Engine events never echo the human prompt, so replay owns this row. Remote-origin rows wait
+        // until the driver accepts the turn: a stopped/preflight-failed retry cannot supersede the prior
+        // durable failure or leak an un-retractable user bubble to the desktop owner.
+        const replayTurn = this.recordRemoteEntry({
+          type: 'RemoteUserTurn',
+          sessionId,
+          // Keep the exact prompt. `(image)` is a legacy display sentinel, not safe retry text.
+          text,
+          ...(internal.clientTurnId ? { clientTurnId: internal.clientTurnId } : {}),
+          hadAttachments,
+          ...(attachmentProvenance?.length ? { attachments: attachmentProvenance } : {}),
+          hadImages,
+        })
+        remoteReplaySeqForAttempt = replayTurn.replaySeq
+        try {
+          const owner = contextForSession(sessionId)
+          if (owner) {
+            // A remote turn needs its missing user bubble appended. A local turn already has an optimistic
+            // bubble, but it still needs the replay identity stamped so a later adoption recognizes it as
+            // the same turn. The renderer distinguishes those two cases with `append`.
+            const win = owner.win
+            if (win && !win.isDestroyed())
+              win.webContents.send(IpcChannels.sessionRemoteUserTurn, {
+                sessionId,
+                text,
+                ...(internal.clientTurnId ? { clientTurnId: internal.clientTurnId } : {}),
+                hadAttachments,
+                ...(attachmentProvenance?.length ? { attachments: attachmentProvenance } : {}),
+                hadImages,
+                ...(inline?.length ? { images: inline } : {}),
+                replaySeq: replayTurn.replaySeq,
+                append: origin === 'remote' && !logicalAlreadyRecorded,
+              })
+          } else if (origin === 'remote' && cwd) {
+            // Still windowless — no renderer to name it. Title on the engine turn path (instant first-words
+            // title, then the selected generated-text writer), persisted into the store the phone reads from.
+            this.titleRemoteSession(sessionId, this.sessionRoots.get(sessionId)?.projectRoot ?? cwd, text)
+          }
+        } catch (error) {
+          // The engine already owns this turn. A renderer-close race or best-effort title write must not
+          // turn a successful driver acceptance into a rejected receipt or clear canonical liveness.
+          log.warn(
+            'remote',
+            'accepted user turn could not be published to its owner',
+            error instanceof Error ? error.message : error,
+          )
+        }
       }
-    }
-    // Desktop already rendered its optimistic row. Preserve its existing early identity stamp; only a
-    // remote-origin row must wait for the Mac's synchronous engine-acceptance boundary. A queued turn has
-    // no optimistic row, so its bubble is echoed by deliverQueued on acceptance, not here.
-    if (origin !== 'remote' && !internal.queued) publishUserTurn()
-    // Label the checkpoint with the prompt text; fall back when it's an image-only turn.
-    if (cwd && !continuingLogicalTurn) {
-      const baseline = await this.runExclusive(cwd, () => this.safeCheckpointResult(cwd, text || '(image)'))
-      throwIfAdmissionCancelled()
-      // Another turn or a human edit can begin while either pre-turn probe is in flight, before this
-      // boundary exists. Consume that late marker at the last possible moment so the first of two
-      // concurrent writers cannot incorrectly claim the shared delta.
-      overlappingWriters ||= this.completionOverlaps.delete(sessionId)
-      let userGit: Awaited<ReturnType<typeof completionGitSnapshot>> | undefined
-      if (
-        !retainedDelegationBoundary ||
-        this.completionTurns.get(sessionId) !== retainedDelegationBoundary
-      ) {
-        userGit = await completionGitSnapshot(cwd)
+      // Desktop already rendered its optimistic row. Preserve its existing early identity stamp; only a
+      // remote-origin row must wait for the Mac's synchronous engine-acceptance boundary. A queued turn has
+      // no optimistic row, so its bubble is echoed by deliverQueued on acceptance, not here.
+      if (origin !== 'remote' && !internal.queued) publishUserTurn()
+      // Label the checkpoint with the prompt text; fall back when it's an image-only turn.
+      if (cwd && !continuingLogicalTurn) {
+        const baseline = await this.runExclusive(cwd, () => this.safeCheckpointResult(cwd, text || '(image)'))
         throwIfAdmissionCancelled()
+        // Another turn or a human edit can begin while either pre-turn probe is in flight, before this
+        // boundary exists. Consume that late marker at the last possible moment so the first of two
+        // concurrent writers cannot incorrectly claim the shared delta.
+        overlappingWriters ||= this.completionOverlaps.delete(sessionId)
+        let userGit: Awaited<ReturnType<typeof completionGitSnapshot>> | undefined
+        if (
+          !retainedDelegationBoundary ||
+          this.completionTurns.get(sessionId) !== retainedDelegationBoundary
+        ) {
+          userGit = await completionGitSnapshot(cwd)
+          throwIfAdmissionCancelled()
+        }
+        // Use the exact checkpoint result atomically, after every pre-boundary await. Reading safety HEAD
+        // in a second call could silently reuse an older turn after a failed checkpoint and attribute
+        // someone else's delta to this task; publishing it before Stop settles creates a phantom turn.
+        if (baseline) this.diffBaselines.set(sessionId, baseline.id)
+        else this.diffBaselines.delete(sessionId)
+        if (
+          retainedDelegationBoundary &&
+          this.completionTurns.get(sessionId) === retainedDelegationBoundary
+        ) {
+          retainedDelegationBoundary.overlappingWriters ||= overlappingWriters
+        } else {
+          this.completionTurns.set(sessionId, {
+            cwd,
+            safetyCommit: baseline?.id ?? null,
+            userGit: userGit!,
+            mutationSeen: false,
+            overlappingWriters,
+          })
+        }
       }
-      // Use the exact checkpoint result atomically, after every pre-boundary await. Reading safety HEAD
-      // in a second call could silently reuse an older turn after a failed checkpoint and attribute
-      // someone else's delta to this task; publishing it before Stop settles creates a phantom turn.
-      if (baseline) this.diffBaselines.set(sessionId, baseline.id)
-      else this.diffBaselines.delete(sessionId)
-      if (
-        retainedDelegationBoundary &&
-        this.completionTurns.get(sessionId) === retainedDelegationBoundary
-      ) {
-        retainedDelegationBoundary.overlappingWriters ||= overlappingWriters
-      } else {
-        this.completionTurns.set(sessionId, {
-          cwd,
-          safetyCommit: baseline?.id ?? null,
-          userGit: userGit!,
-          mutationSeen: false,
-          overlappingWriters,
+      // Split document attachments out of a phone turn: save each to `.koda/scratch/` and hand the
+      // engine the path (attachedFilesNote — the same note the desktop composer appends), leaving only
+      // real images to go inline. Best-effort like the desktop: a failed save just drops off the list.
+      let engineText = text
+      if (docs.length && cwd) {
+        const saved = await Promise.all(
+          docs.map((d) =>
+            saveScratchWithRetention(cwd, d.mediaType, d.dataBase64, d.name).catch(() => null),
+          ),
+        )
+        throwIfAdmissionCancelled()
+        const paths = saved.filter((p): p is string => p !== null)
+        if (paths.length) engineText = `${engineText}\n\n${attachedFilesNote(paths)}`
+      }
+      throwIfAdmissionCancelled()
+      // Phone turns only: mirror what the desktop composer already did renderer-side (store.send) — write
+      // each real image to `.koda/scratch/` so a phone-dropped screenshot survives the turn and shows up in
+      // the Recent images strip (which only scans that folder). It still goes inline to the engine below — a
+      // path note is doc-only. Guarded to 'remote' so a desktop image (saved by the renderer) isn't written
+      // twice. Best-effort; once a file lands, nudge the owning window to refresh the strip (this save races
+      // the sync user-turn forward above, so the notify comes after the write, not on turn receipt).
+      if (newRemoteAttempt && inline?.length && cwd) {
+        void Promise.all(
+          inline.map((i) =>
+            saveScratchWithRetention(cwd, i.mediaType, i.dataBase64, i.name).catch(() => null),
+          ),
+        ).then((saved) => {
+          if (!saved.some((p) => p)) return
+          const win = contextForSession(sessionId)?.win
+          if (win && !win.isDestroyed()) win.webContents.send(IpcChannels.scratchChanged)
         })
       }
-    }
-    // Split document attachments out of a phone turn: save each to `.koda/scratch/` and hand the
-    // engine the path (attachedFilesNote — the same note the desktop composer appends), leaving only
-    // real images to go inline. Best-effort like the desktop: a failed save just drops off the list.
-    let engineText = text
-    if (docs.length && cwd) {
-      const saved = await Promise.all(
-        docs.map((d) =>
-          saveScratchWithRetention(cwd, d.mediaType, d.dataBase64, d.name).catch(() => null),
-        ),
-      )
+      // Ride any finished background-workflow results in ahead of the human's words, framed as context so
+      // the agent picks up where it left off. Only what the ENGINE sees is augmented — the user's visible
+      // bubble, replay entry, checkpoint label and titling above all use the untouched `text`.
+      const pending =
+        continuingLogicalTurn || internal.compact ? '' : this.drainWorkflowResults(sessionId)
+      const withResults = pending ? (engineText ? `${pending}\n\n${engineText}` : pending) : engineText
+      // A turn written to a child that is about to die on a resume miss goes nowhere, and the user would
+      // watch their message sit unanswered. Hold it until the turn actually completes, so the recovery can
+      // replay it into the clean session. Overwritten each turn, so it is never more than one message.
+      // Held WITHOUT the restore notice: the replay re-enters this method, and each send injects the
+      // currently pending notice exactly once.
+      // A continuation is infrastructure, not a new human turn. Keep the first accepted turn's untouched
+      // visible payload and original engine material authoritative across any number of broker/resume-miss
+      // respawns; otherwise a later miss could replay a broker nudge or path-expanded text as the user's row.
+      if (internal.compact) this.pendingTurns.delete(sessionId)
+      else if (!internal.logicalContinuation || !this.pendingTurns.has(sessionId))
+        this.pendingTurns.set(sessionId, {
+          engineText: withResults,
+          ...(inline?.length ? { inlineImages: inline } : {}),
+          visible: {
+            text,
+            ...(images?.length ? { attachments: images } : {}),
+            origin,
+            ...(internal.attemptId ? { attemptId: internal.attemptId } : {}),
+            ...(internal.clientTurnId ? { clientTurnId: internal.clientTurnId } : {}),
+          },
+        })
+      // A restore notice rides even a logical continuation: the tree moved regardless of whose turn this
+      // is, and an agent resuming mid-turn is exactly the one holding the stalest file contents.
+      const notice = internal.compact ? '' : (this.pendingRestoreNotices.get(sessionId) ?? '')
       throwIfAdmissionCancelled()
-      const paths = saved.filter((p): p is string => p !== null)
-      if (paths.length) engineText = `${engineText}\n\n${attachedFilesNote(paths)}`
-    }
-    throwIfAdmissionCancelled()
-    // Phone turns only: mirror what the desktop composer already did renderer-side (store.send) — write
-    // each real image to `.koda/scratch/` so a phone-dropped screenshot survives the turn and shows up in
-    // the Recent images strip (which only scans that folder). It still goes inline to the engine below — a
-    // path note is doc-only. Guarded to 'remote' so a desktop image (saved by the renderer) isn't written
-    // twice. Best-effort; once a file lands, nudge the owning window to refresh the strip (this save races
-    // the sync user-turn forward above, so the notify comes after the write, not on turn receipt).
-    if (newRemoteAttempt && inline?.length && cwd) {
-      void Promise.all(
-        inline.map((i) =>
-          saveScratchWithRetention(cwd, i.mediaType, i.dataBase64, i.name).catch(() => null),
-        ),
-      ).then((saved) => {
-        if (!saved.some((p) => p)) return
-        const win = contextForSession(sessionId)?.win
-        if (win && !win.isDestroyed()) win.webContents.send(IpcChannels.scratchChanged)
-      })
-    }
-    // Ride any finished background-workflow results in ahead of the human's words, framed as context so
-    // the agent picks up where it left off. Only what the ENGINE sees is augmented — the user's visible
-    // bubble, replay entry, checkpoint label and titling above all use the untouched `text`.
-    const pending =
-      continuingLogicalTurn || internal.compact ? '' : this.drainWorkflowResults(sessionId)
-    const withResults = pending ? (engineText ? `${pending}\n\n${engineText}` : pending) : engineText
-    // A turn written to a child that is about to die on a resume miss goes nowhere, and the user would
-    // watch their message sit unanswered. Hold it until the turn actually completes, so the recovery can
-    // replay it into the clean session. Overwritten each turn, so it is never more than one message.
-    // Held WITHOUT the restore notice: the replay re-enters this method, and each send injects the
-    // currently pending notice exactly once.
-    // A continuation is infrastructure, not a new human turn. Keep the first accepted turn's untouched
-    // visible payload and original engine material authoritative across any number of broker/resume-miss
-    // respawns; otherwise a later miss could replay a broker nudge or path-expanded text as the user's row.
-    if (internal.compact) this.pendingTurns.delete(sessionId)
-    else if (!internal.logicalContinuation || !this.pendingTurns.has(sessionId))
-      this.pendingTurns.set(sessionId, {
-        engineText: withResults,
-        ...(inline?.length ? { inlineImages: inline } : {}),
-        visible: {
-          text,
-          ...(images?.length ? { attachments: images } : {}),
-          origin,
-          ...(internal.attemptId ? { attemptId: internal.attemptId } : {}),
-          ...(internal.clientTurnId ? { clientTurnId: internal.clientTurnId } : {}),
-        },
-      })
-    // A restore notice rides even a logical continuation: the tree moved regardless of whose turn this
-    // is, and an agent resuming mid-turn is exactly the one holding the stalest file contents.
-    const notice = internal.compact ? '' : (this.pendingRestoreNotices.get(sessionId) ?? '')
-    throwIfAdmissionCancelled()
-    let sent: boolean | void
-    let acceptedAdmission: boolean
-    try {
-      sent = internal.compact
-        ? session.compact!()
-        : session.sendTurn(
-            notice ? (withResults ? `${notice}\n\n${withResults}` : notice) : withResults,
-            inline?.length ? inline : undefined,
-          )
-      acceptedAdmission =
-        sent !== false && !!admission && this.turnAdmissions.get(sessionId) === admission
+      let sent: boolean | void
+      let acceptedAdmission: boolean
+      try {
+        // Billing can change while a checkpoint or attachment is being prepared (including by the
+        // clock crossing the fallback reset). Refuse rather than send one more paid turn on a stale key;
+        // the retry takes the normal realignment path above. No await between this check and dispatch.
+        if (this.spawnDrifted(sessionId)) {
+          // The rejected turn never delivered the drained background results; preserve them for retry.
+          if (pending)
+            this.pendingWorkflowResults.set(sessionId, [pending, ...(this.pendingWorkflowResults.get(sessionId) ?? [])])
+          throw new Error('The session settings or billing changed while preparing this message. Try sending again.')
+        }
+        sent = internal.compact
+          ? session.compact!()
+          : session.sendTurn(
+              notice ? (withResults ? `${notice}\n\n${withResults}` : notice) : withResults,
+              inline?.length ? inline : undefined,
+            )
+        engineAccepted = sent !== false
+        acceptedAdmission =
+          sent !== false && !!admission && this.turnAdmissions.get(sessionId) === admission
+      } catch (error) {
+        // A synchronous driver write failure is the throwing form of `false`: no engine turn exists to
+        // publish a terminal event, so release every lifecycle claim here and preserve the driver error.
+        this.clearWorking(sessionId)
+        this.pendingTurns.delete(sessionId)
+        this.maybeFinishCompletionTurn(sessionId)
+        throw error
+      } finally {
+        // No await exists between the final cancellation check and the engine call. Once the call returns,
+        // Stop is once again a real engine interrupt rather than a prepared-turn cancellation.
+        releaseAdmission()
+      }
+      if (sent === false) {
+        // A dead/unwritable child refused the turn synchronously. Release canonical liveness and reject
+        // the caller so a remote outbox keeps the exact bubble retryable instead of treating it as acked.
+        this.clearWorking(sessionId)
+        this.pendingTurns.delete(sessionId)
+        this.maybeFinishCompletionTurn(sessionId)
+        throw new Error('The engine did not accept this turn. Try again.')
+      }
+      // The engine owns a fresh human turn now. It supersedes either a seen/unseen completion or an
+      // unresolved terminal error; infrastructure continuations remain the same logical turn and retain it.
+      if (!internal.logicalContinuation) this.terminalAttention.delete(sessionId)
+      if (!internal.logicalContinuation && !internal.compact) {
+        const clean = text.trim()
+        if (clean && clean !== '(image)' && !this.sessionFirstPrompts.has(sessionId))
+          this.sessionFirstPrompts.set(sessionId, clean)
+      }
+      if (acceptedAdmission && admission) {
+        this.acceptedTurns.set(sessionId, {
+          generation: admission.generation,
+          cancelled: false,
+          session,
+        })
+        // A replacement turn owns the session now, so any stopped-turn marker has no job left. Admission
+        // could not have passed while it was settling, which means its suppression window is already over;
+        // keeping the generation past that point is what made THIS turn's own terminal look like the
+        // stopped predecessor's, skip the whole settle block, and strand the session one turn later —
+        // reintroducing the exact lock this branch removes, in the no-terminal case the bound exists for.
+        this.clearStoppedTurn(sessionId)
+      } else if (internal.logicalContinuation) {
+        // Stop must follow the logical turn onto its replacement child. Keeping the old AcceptedTurn object
+        // would make interrupt() correctly reject the dead process but then decline to stop the live resend.
+        const accepted = this.acceptedTurns.get(sessionId)
+        this.acceptedTurns.set(sessionId, {
+          generation: accepted?.generation ?? ++this.nextTurnAdmissionGeneration,
+          cancelled: accepted?.cancelled ?? false,
+          session,
+        })
+      }
+      if (newRemoteAttempt && internal.attemptId)
+        this.rememberAcceptedRemoteAttempt(
+          sessionId,
+          internal.attemptId,
+          attemptFingerprint!,
+          internal.clientTurnId,
+        )
+      // Record accepted B before rewriting A. The replay append is fail-soft; the following strip's full
+      // rewrite can therefore heal a failed append and persist both A-without-bytes and B together.
+      if (newRemoteAttempt) publishUserTurn()
+      // Any accepted human follow-up supersedes the prior retryable failure, regardless of which head
+      // sent it. Until this boundary, Stop/preflight failure must leave the old exact bytes authoritative.
+      if (!internal.logicalContinuation && !internal.compact && previousRemotePayload?.failed) {
+        this.stripRemoteTurnPayload(sessionId, previousRemotePayload)
+        if (this.remoteTurnPayloads.get(sessionId) === previousRemotePayload)
+          this.remoteTurnPayloads.delete(sessionId)
+      }
+      if (newRemoteAttempt) {
+        if (internal.attemptId || internal.clientTurnId) {
+          const exactAttachmentChars =
+            images?.reduce((total, image) => total + image.dataBase64.length, 0) ?? 0
+          this.setRemoteTurnPayload(sessionId, {
+            replaySeq: remoteReplaySeqForAttempt,
+            attemptId: internal.attemptId,
+            clientTurnId: internal.clientTurnId,
+            ...(images?.length && exactAttachmentChars <= MAX_DURABLE_TURN_ATTACHMENT_BASE64_CHARS
+              ? { attachments: images }
+              : {}),
+            failed: false,
+          })
+        }
+      }
+      // Acceptance is not delivery: the child can die mid-write, a Codex turn/start can still reject,
+      // and broker recovery can respawn mid-turn. The notice therefore STAYS pending — armed only
+      // records what this turn carried so forward() can discharge it at the genuine TurnComplete.
+      if (notice) this.armedRestoreNotices.set(sessionId, notice)
+      // The revision rides the receipt so the sending head learns, in the same round trip, which launcher
+      // rows already account for this turn. Read AFTER the working claim above, never before it.
+      return { status: 'accepted', workingRevision: this.workingRevision(sessionId), statusEpoch: this.statusEpoch(sessionId) }
     } catch (error) {
-      // A synchronous driver write failure is the throwing form of `false`: no engine turn exists to
-      // publish a terminal event, so release every lifecycle claim here and preserve the driver error.
-      this.clearWorking(sessionId)
-      this.pendingTurns.delete(sessionId)
-      this.maybeFinishCompletionTurn(sessionId)
+      // Preparation owns the admission until the driver takes the turn. An exception between
+      // claiming it and sending (checkpoint, attachment, or publication) has no engine terminal
+      // to release it. Only this generation may clear liveness; a delayed failure must leave a
+      // successor that reused the session id alone.
+      if (!engineAccepted && releaseAdmission() && workingClaimed) {
+        this.clearWorking(sessionId)
+        this.pendingTurns.delete(sessionId)
+        this.maybeFinishCompletionTurn(sessionId)
+      }
       throw error
     } finally {
-      // No await exists between the final cancellation check and the engine call. Once the call returns,
-      // Stop is once again a real engine interrupt rather than a prepared-turn cancellation.
       releaseAdmission()
     }
-    if (sent === false) {
-      // A dead/unwritable child refused the turn synchronously. Release canonical liveness and reject
-      // the caller so a remote outbox keeps the exact bubble retryable instead of treating it as acked.
-      this.clearWorking(sessionId)
-      this.pendingTurns.delete(sessionId)
-      this.maybeFinishCompletionTurn(sessionId)
-      throw new Error('The engine did not accept this turn. Try again.')
-    }
-    // The engine owns a fresh human turn now. It supersedes either a seen/unseen completion or an
-    // unresolved terminal error; infrastructure continuations remain the same logical turn and retain it.
-    if (!internal.logicalContinuation) this.terminalAttention.delete(sessionId)
-    if (!internal.logicalContinuation && !internal.compact) {
-      const clean = text.trim()
-      if (clean && clean !== '(image)' && !this.sessionFirstPrompts.has(sessionId))
-        this.sessionFirstPrompts.set(sessionId, clean)
-    }
-    if (acceptedAdmission && admission) {
-      this.acceptedTurns.set(sessionId, {
-        generation: admission.generation,
-        cancelled: false,
-        session,
-      })
-      // A replacement turn owns the session now, so any stopped-turn marker has no job left. Admission
-      // could not have passed while it was settling, which means its suppression window is already over;
-      // keeping the generation past that point is what made THIS turn's own terminal look like the
-      // stopped predecessor's, skip the whole settle block, and strand the session one turn later —
-      // reintroducing the exact lock this branch removes, in the no-terminal case the bound exists for.
-      this.clearStoppedTurn(sessionId)
-    } else if (internal.logicalContinuation) {
-      // Stop must follow the logical turn onto its replacement child. Keeping the old AcceptedTurn object
-      // would make interrupt() correctly reject the dead process but then decline to stop the live resend.
-      const accepted = this.acceptedTurns.get(sessionId)
-      this.acceptedTurns.set(sessionId, {
-        generation: accepted?.generation ?? ++this.nextTurnAdmissionGeneration,
-        cancelled: accepted?.cancelled ?? false,
-        session,
-      })
-    }
-    if (newRemoteAttempt && internal.attemptId)
-      this.rememberAcceptedRemoteAttempt(
-        sessionId,
-        internal.attemptId,
-        attemptFingerprint!,
-        internal.clientTurnId,
-      )
-    // Record accepted B before rewriting A. The replay append is fail-soft; the following strip's full
-    // rewrite can therefore heal a failed append and persist both A-without-bytes and B together.
-    if (newRemoteAttempt) publishUserTurn()
-    // Any accepted human follow-up supersedes the prior retryable failure, regardless of which head
-    // sent it. Until this boundary, Stop/preflight failure must leave the old exact bytes authoritative.
-    if (!internal.logicalContinuation && !internal.compact && previousRemotePayload?.failed) {
-      this.stripRemoteTurnPayload(sessionId, previousRemotePayload)
-      if (this.remoteTurnPayloads.get(sessionId) === previousRemotePayload)
-        this.remoteTurnPayloads.delete(sessionId)
-    }
-    if (newRemoteAttempt) {
-      if (internal.attemptId || internal.clientTurnId) {
-        const exactAttachmentChars =
-          images?.reduce((total, image) => total + image.dataBase64.length, 0) ?? 0
-        this.setRemoteTurnPayload(sessionId, {
-          replaySeq: remoteReplaySeqForAttempt,
-          attemptId: internal.attemptId,
-          clientTurnId: internal.clientTurnId,
-          ...(images?.length && exactAttachmentChars <= MAX_DURABLE_TURN_ATTACHMENT_BASE64_CHARS
-            ? { attachments: images }
-            : {}),
-          failed: false,
-        })
-      }
-    }
-    // Acceptance is not delivery: the child can die mid-write, a Codex turn/start can still reject,
-    // and broker recovery can respawn mid-turn. The notice therefore STAYS pending — armed only
-    // records what this turn carried so forward() can discharge it at the genuine TurnComplete.
-    if (notice) this.armedRestoreNotices.set(sessionId, notice)
-    // The revision rides the receipt so the sending head learns, in the same round trip, which launcher
-    // rows already account for this turn. Read AFTER the working claim above, never before it.
-    return { status: 'accepted', workingRevision: this.workingRevision(sessionId), statusEpoch: this.statusEpoch(sessionId) }
   }
 
   /**
@@ -1703,7 +1710,7 @@ export class EngineSessionManager {
   queuedTurnsForProject(projectPath: string): { sessionId: string; text: string; attachmentCount: number }[] {
     const root = realpathOrSelf(projectPath)
     return [...this.queuedTurns.entries()].flatMap(([sessionId, payload]) =>
-      realpathOrSelf(this.projectDirs.get(sessionId) ?? '') === root
+      realpathOrSelf(this.sessionRoots.get(sessionId)?.projectRoot ?? '') === root
         ? [{ sessionId, text: queuedMergedDisplay(payload.segments), attachmentCount: queuedMergedAttachments(payload.segments).length }]
         : [],
     )
@@ -2019,7 +2026,7 @@ export class EngineSessionManager {
    * human edit can make an old session reclaim it. Must run inside the project's checkpoint chain. */
   private async refreshCompletionStatesLocked(projectPath: string): Promise<void> {
     const root = realpathOrSelf(projectPath)
-    for (const [sessionId, cwd] of this.projectDirs) {
+    for (const [sessionId, { workspaceRoot: cwd }] of this.sessionRoots.entries()) {
       if (realpathOrSelf(cwd) !== root) continue
       const priorOwned = this.completionPaths.get(sessionId)
       const priorUncertainty = this.completionUncertainty.get(sessionId)
@@ -2049,7 +2056,7 @@ export class EngineSessionManager {
     await this.runExclusive(projectPath, () => this.refreshCompletionStatesLocked(projectPath))
     const root = realpathOrSelf(projectPath)
     return [...this.completionStates.entries()].flatMap(([sessionId, state]) =>
-      realpathOrSelf(this.projectDirs.get(sessionId) ?? '') === root ? [state] : [],
+      realpathOrSelf(this.sessionRoots.get(sessionId)?.workspaceRoot ?? '') === root ? [state] : [],
     )
   }
 
@@ -2062,8 +2069,14 @@ export class EngineSessionManager {
   /** The cwd a session runs in — its safety-git root, and the correct base for resolving/diffing the
    *  files it edits. A background session (or one launched in another folder) can differ from the
    *  window's project root, so a diff MUST resolve against this, not the sender window. */
-  getSessionCwd(sessionId: string): string | undefined {
-    return this.projectDirs.get(sessionId)
+  sessionWorkspaceForProject(sessionId: string, project: string): WorkspaceRoot {
+    if (!this.sessionRoots.get(sessionId)) {
+      // A failed process replacement releases its in-memory ownership. The user can retry the
+      // persisted conversation immediately, without a window reload to repopulate this registry.
+      const stored = readPersistedSession(project, sessionId)
+      if (stored && isAbsolute(stored.cwd)) this.sessionRoots.remember(sessionId, stored.cwd, project)
+    }
+    return this.sessionRoots.forProject(sessionId, project).workspaceRoot
   }
 
   private pushStageReceipt(candidate: StageReceipt): void {
@@ -2089,14 +2102,14 @@ export class EngineSessionManager {
   stageReceiptsForProject(projectPath: string): StageReceipt[] {
     const root = realpathOrSelf(projectPath)
     return [...this.stageReceipts.entries()].flatMap(([sessionId, receipts]) =>
-      realpathOrSelf(this.projectDirs.get(sessionId) ?? '') === root ? receipts : [],
+      realpathOrSelf(this.sessionRoots.get(sessionId)?.projectRoot ?? '') === root ? receipts : [],
     )
   }
 
   /** Broker implementation for `present_file`. Paths stay portable in the receipt; each UI head
    * projects them through the session workspace it already owns. */
   async presentFile(sessionId: string, args: PresentFileArgs): Promise<StageReceipt> {
-    const cwd = this.projectDirs.get(sessionId)
+    const cwd = this.sessionRoots.get(sessionId)?.workspaceRoot
     if (!cwd) throw new Error('unknown session workspace')
     const prepared = preparePresentFile(cwd, args)
     const checkpointId = prepared.view === 'diff' ? this.diffBaselines.get(sessionId) : undefined
@@ -2118,7 +2131,7 @@ export class EngineSessionManager {
 
   /** Shared desktop/phone local-link authority. Callers name a session, never a root. */
   resolveStageLink(sessionId: string, href: string): StageLinkTarget {
-    const cwd = this.projectDirs.get(sessionId)
+    const cwd = this.sessionRoots.get(sessionId)?.workspaceRoot
     if (!cwd) return { kind: 'declined', reason: 'That session is no longer available.' }
     return resolveStageLink(cwd, href)
   }
@@ -2143,7 +2156,7 @@ export class EngineSessionManager {
       if (ownerTurn && realpathOrSelf(ownerTurn.cwd) === root) ownerTurn.mutationSeen = true
     }
     for (const sessionId of this.working) {
-      if (realpathOrSelf(this.projectDirs.get(sessionId) ?? '') !== root) continue
+      if (realpathOrSelf(this.sessionRoots.get(sessionId)?.workspaceRoot ?? '') !== root) continue
       const turn = this.completionTurns.get(sessionId)
       if (owner !== 'external' && owner === sessionId) {
         continue
@@ -2189,14 +2202,14 @@ export class EngineSessionManager {
     sessionId: string,
     checkpointLabel: string,
   ): Promise<ProjectMutationScope | null> {
-    const cwd = this.projectDirs.get(sessionId)
+    const cwd = this.sessionRoots.get(sessionId)?.workspaceRoot
     if (!cwd) return null
     return this.runExclusive(cwd, async () => {
       const baseline = await this.safeCheckpointResult(cwd, checkpointLabel)
       if (!baseline) return null
       const root = realpathOrSelf(cwd)
       const ambiguous = [...this.working].some(
-        (otherId) => otherId !== sessionId && realpathOrSelf(this.projectDirs.get(otherId) ?? '') === root,
+        (otherId) => otherId !== sessionId && realpathOrSelf(this.sessionRoots.get(otherId)?.workspaceRoot ?? '') === root,
       )
       const scope: LiveProjectMutationScope = {
         cwd,
@@ -2245,7 +2258,7 @@ export class EngineSessionManager {
         const anotherTurnIsActive = [...this.working].some(
           (otherId) =>
             otherId !== live.sessionId &&
-            realpathOrSelf(this.projectDirs.get(otherId) ?? '') === root,
+            realpathOrSelf(this.sessionRoots.get(otherId)?.workspaceRoot ?? '') === root,
         )
         const boundary = this.completionTurns.get(live.sessionId)
         const overlapObserved =
@@ -2287,7 +2300,7 @@ export class EngineSessionManager {
     sessionId: string,
     label: string,
   ): Promise<CheckpointResult | null> {
-    const cwd = this.projectDirs.get(sessionId)
+    const cwd = this.sessionRoots.get(sessionId)?.workspaceRoot
     if (!cwd) return null
     return this.runExclusive(cwd, () => this.safeCheckpointResult(cwd, label))
   }
@@ -2301,7 +2314,7 @@ export class EngineSessionManager {
 
   /** The gate's per-tool checkpoint (completes before an `allow` returns to the engine). */
   private async checkpointForSession(sessionId: string, label: string): Promise<boolean> {
-    const cwd = this.projectDirs.get(sessionId)
+    const cwd = this.sessionRoots.get(sessionId)?.workspaceRoot
     if (!cwd) return false
     return this.runExclusive(cwd, async () => {
       this.noteProjectMutation(cwd, sessionId)
@@ -2379,7 +2392,7 @@ export class EngineSessionManager {
   private remapLiveSafetyHandles(cwd: string, remap: Map<string, string>): void {
     const root = realpathOrSelf(cwd)
     const inProject = (sessionId: string): boolean =>
-      realpathOrSelf(this.projectDirs.get(sessionId) ?? '') === root
+      realpathOrSelf(this.sessionRoots.get(sessionId)?.workspaceRoot ?? '') === root
 
     for (const [sessionId, base] of this.diffBaselines) {
       const mapped = remap.get(base)
@@ -2449,9 +2462,9 @@ export class EngineSessionManager {
     // engine's warm start. The gate mode is already pinned above and sendTurn applies plan on the first
     // turn's spawn, so wait for the driver to report a resumable conversation.
     const conversationStarted =
-      !!this.projectDirs.get(sessionId) && this.resumeCursors.get(sessionId)?.resumable === true
+      !!this.sessionRoots.get(sessionId)?.workspaceRoot && this.resumeCursors.get(sessionId)?.resumable === true
     if (crossesPlan && conversationStarted && !contextForSession(sessionId) && this.sessions.has(sessionId)) {
-      const cwd = this.projectDirs.get(sessionId)
+      const cwd = this.sessionRoots.get(sessionId)?.workspaceRoot
       if (!cwd) return
       const { model, effort } = this.sessionModelEffort.get(sessionId) ?? {}
       const engineId = this.sessionEngines.get(sessionId) ?? 'claude'
@@ -2559,10 +2572,9 @@ export class EngineSessionManager {
     return { ...this.sessionModelEffort.get(sessionId), activeModel: this.resolvedModels.get(sessionId) }
   }
 
-  /** True when the live child's actual spawn triple no longer matches the session's intended one — i.e.
-   *  a turn sent now would run on the wrong model/effort/engine. `undefined` spawnedWith (never spawned
-   *  by us) can't drift. Normalises '' / undefined to one "engine default" so a Default pick doesn't read
-   *  as a change, and defaults the engine to 'claude' on both sides. */
+  /** True when the live child's spawn posture no longer matches the intended model/effort/engine
+   *  or effective billing credential. Normalises empty model/effort to the engine default.
+   *  An absent spawnedWith entry (a non-spawned session) has no recorded posture to compare. */
   private spawnDrifted(sessionId: string): boolean {
     const actual = this.spawnedWith.get(sessionId)
     if (!actual) return false
@@ -2571,8 +2583,17 @@ export class EngineSessionManager {
     return (
       (actual.model || undefined) !== (intent.model || undefined) ||
       (actual.effort || undefined) !== (intent.effort || undefined) ||
-      (actual.engineId || 'claude') !== intendedEngine
+      (actual.engineId || 'claude') !== intendedEngine ||
+      this.billingDrifted(sessionId)
     )
+  }
+
+  /** Claude -p reads its environment credential once. Codex has a separate auth-home lifecycle;
+   *  do not infer its live credential from the desired key. */
+  private billingDrifted(sessionId: string): boolean {
+    const actual = this.spawnedWith.get(sessionId)
+    return actual?.engineId === 'claude' &&
+      actual.apiKeyFingerprint !== apiKeyFingerprint(this.effectiveApiKey('claude'))
   }
 
   /** Sessions blocked on a human answer right now — the phone launcher's "Needs you" triage. */
@@ -2596,7 +2617,7 @@ export class EngineSessionManager {
   pendingRequestsForProject(projectPath: string): ApprovalRequest[] {
     const root = realpathOrSelf(projectPath)
     return Object.keys(this.gate.pendingBySession()).flatMap((sessionId) =>
-      realpathOrSelf(this.projectDirs.get(sessionId) ?? '') === root ? this.gate.pendingRequests(sessionId) : [],
+      realpathOrSelf(this.sessionRoots.get(sessionId)?.projectRoot ?? '') === root ? this.gate.pendingRequests(sessionId) : [],
     )
   }
 
@@ -2687,15 +2708,15 @@ export class EngineSessionManager {
     // the old one — upsert it into the project store here (same reason + same window guard + same
     // resumed-id resolution as persistRemoteTitle; a windowed session's renderer owns the blob, and
     // writing would race it). The Codex thread id rides along so a post-restart resume finds its thread.
-    const cwd = this.projectDirs.get(sessionId)
+    const roots = this.sessionRoots.get(sessionId)
     // A null store = present but unreadable: skip the write (never rewrite it from a fresh empty one)
     // while the broadcast below still goes out.
-    const store = cwd && !contextForSession(sessionId) ? this.projectStore(cwd) : null
-    if (cwd && store) {
+    const store = roots && !contextForSession(sessionId) ? this.projectStore(roots.projectRoot) : null
+    if (roots && store) {
       const storeId = this.resumedFrom.get(sessionId) ?? sessionId
       let stored = store.sessions.find((s) => s.id === storeId)
       if (!stored) {
-        stored = { id: storeId, label: this.sessionLabel(sessionId, cwd), cwd, userNamed: false, items: [] }
+        stored = { id: storeId, label: this.sessionLabel(sessionId, roots.projectRoot), cwd: roots.workspaceRoot, userNamed: false, items: [] }
         store.sessions.push(stored)
       }
       stored.model = model
@@ -2703,7 +2724,7 @@ export class EngineSessionManager {
       if (opts.engineId) stored.engineId = opts.engineId
       const cursor = this.resumeCursors.get(sessionId)
       if (cursor) stored.resumeCursor = cursor
-      saveProjectSessions(cwd, store)
+      saveProjectSessions(roots.projectRoot, store)
     }
     this.forward({
       type: 'ModelEffortChanged',
@@ -2772,8 +2793,9 @@ export class EngineSessionManager {
    *  respawn). Pass the FULL desired pair — both are applied, so neither resets to default. Caller
    *  should avoid this mid-turn (the respawn would drop an in-flight turn); the remote client gates it. */
   async changeSessionModelEffort(sessionId: string, opts: { model?: string; effort?: string; engineId?: EngineId }): Promise<void> {
-    const cwd = this.projectDirs.get(sessionId)
-    if (!cwd) throw new Error(`unknown session: ${sessionId}`)
+    const roots = this.sessionRoots.get(sessionId)
+    if (!roots) throw new Error(`unknown session: ${sessionId}`)
+    const cwd = roots.workspaceRoot
     const engineId = opts.engineId ?? this.sessionEngines.get(sessionId) ?? 'claude'
     const previousIntent = this.sessionModelEffort.get(sessionId) ?? {}
     const previousEngine = this.sessionEngines.get(sessionId) ?? 'claude'
@@ -2795,14 +2817,14 @@ export class EngineSessionManager {
     // Codex session to Codex before the user typed anything. Real content is a sent turn, a replayed phone
     // turn, persisted renderer items, or Claude's on-disk conversation.
     const storeId = this.resumedFrom.get(sessionId) ?? sessionId
-    const stored = this.projectStore(cwd)?.sessions.find((s) => s.id === storeId)
+    const stored = this.projectStoreReadOnly(roots.projectRoot)?.sessions.find((s) => s.id === storeId)
     const conversationStarted =
       this.working.has(sessionId) ||
       this.remoteEventLog.get(sessionId)?.some((e) => e.type === 'RemoteUserTurn') === true ||
       Boolean(stored?.items?.length) ||
       // An engine that keeps a readable conversation on disk proves content that way; one that doesn't
       // returns false here and the signals above decide.
-      engineConversationHasContent(prevEngine, cwd, storeId)
+      engineConversationHasContent(prevEngine, this.sessionRoots.get(sessionId)?.conversationRoot ?? cwd, storeId)
     if (engineId !== prevEngine && conversationStarted)
       throw new Error('the engine is locked once a conversation has started — start a new chat to switch')
     // Record + broadcast FIRST so the desktop's pill/persisted pick follows the phone's change (else its
@@ -2861,11 +2883,12 @@ export class EngineSessionManager {
       this.seedActiveSubagentsIntoRemoteReplay(sessionId)
       return
     }
-    const cwd = this.projectDirs.get(sessionId)
-    if (!cwd) return
+    const roots = this.sessionRoots.get(sessionId)
+    if (!roots) return
+    const cwd = roots.workspaceRoot
     const storedId = this.resumedFrom.get(sessionId) ?? sessionId
     const persistedSeq =
-      this.projectStore(cwd)?.sessions.find((session) => session.id === storedId)?.replaySeq ?? 0
+      this.projectStoreReadOnly(roots.projectRoot)?.sessions.find((session) => session.id === storedId)?.replaySeq ?? 0
     const durable = normalizeReplaySequence(
       settleRestoredDelegationReplay(loadRemoteReplay(cwd, storedId, sessionId)),
     )
@@ -2899,7 +2922,7 @@ export class EngineSessionManager {
   }
   private noteEngineActivity(sessionId: string): void {
     if (this.dreamSessions.has(sessionId)) return
-    const cwd = this.projectDirs.get(sessionId)
+    const cwd = this.sessionRoots.get(sessionId)?.projectRoot
     if (cwd) this.engineActivityListener?.(cwd)
   }
 
@@ -3015,7 +3038,7 @@ export class EngineSessionManager {
   revealDreamSession(sessionId: string): void {
     if (!this.deferredDreamVisibility.delete(sessionId)) return
     const label = this.deferredDreamLabels.get(sessionId)
-    const cwd = this.projectDirs.get(sessionId)
+    const cwd = this.sessionRoots.get(sessionId)?.projectRoot
     if (!cwd || !this.sessions.has(sessionId)) {
       this.deferredDreamLabels.delete(sessionId)
       return
@@ -3039,7 +3062,7 @@ export class EngineSessionManager {
   private representedSessionIds(): string[] {
     const ids = new Set(this.sessions.keys())
     for (const id of [...this.recoveringBroker, ...this.resumeMissRecovery])
-      if (this.projectDirs.has(id)) ids.add(id)
+      if (this.sessionRoots.get(id)) ids.add(id)
     return [...ids]
   }
 
@@ -3047,7 +3070,7 @@ export class EngineSessionManager {
    *  for it with no owner. Release it here, extending the cleanup recoverBroker already did for
    *  `turnReplies`, so a failed recovery cannot leave a remote head looking at a session that is gone. */
   private releasePreservedSessionState(sessionId: string): void {
-    this.projectDirs.delete(sessionId)
+    this.sessionRoots.delete(sessionId)
     this.sessionEngines.delete(sessionId)
     this.lastActivityAt.delete(sessionId)
     this.lastLines.delete(sessionId)
@@ -3062,7 +3085,7 @@ export class EngineSessionManager {
       .filter((id) => !this.deferredDreamVisibility.has(id))
       .sort((a, b) => (this.lastActivityAt.get(b) ?? 0) - (this.lastActivityAt.get(a) ?? 0))
       .map((id) => {
-        const cwd = this.projectDirs.get(id) ?? ''
+        const cwd = this.sessionRoots.get(id)?.projectRoot ?? ''
         return {
           id,
           cwd,
@@ -3192,7 +3215,7 @@ export class EngineSessionManager {
    *  row. Remote resumes resolve through `resumedFrom`. */
   private sessionLabel(id: string, cwd: string): string {
     const storedId = this.resumedFrom.get(id) ?? id
-    const stored = this.projectStore(cwd)?.sessions.find((s) => s.id === storedId)
+    const stored = this.projectStoreReadOnly(cwd)?.sessions.find((s) => s.id === storedId)
     const label = stored?.label?.trim()
     // A persisted userNamed row is the renderer/windowless owner's acknowledgement. Until that
     // exists, retain the pending dated lock across adoption/reload; afterward a real user rename wins.
@@ -3234,7 +3257,7 @@ export class EngineSessionManager {
     const clean = text.trim()
     if (!clean) return // image-only turn — let the next text turn name it
     const storedId = this.resumedFrom.get(sessionId) ?? sessionId
-    const stored = this.projectStore(cwd)?.sessions.find((s) => s.id === storedId)
+    const stored = this.projectStoreReadOnly(cwd)?.sessions.find((s) => s.id === storedId)
     const storedLabel = stored?.label?.trim()
     // Already meaningfully named (a resumed past session, or a restart-resume) — never re-title.
     // Folder names and creation placeholders are not titles; a pre-turn posture pick can persist one.
@@ -3354,11 +3377,13 @@ export class EngineSessionManager {
    * billing path on the user's behalf. Undefined when the id names nothing Koda can see.
    */
   sessionEngine(cwd: string, sessionId: string): EngineId | undefined {
+    const known = this.sessionRoots.get(sessionId)
+    if (known && realpathOrSelf(known.projectRoot) !== realpathOrSelf(cwd)) return undefined
     const live = this.sessionEngines.get(sessionId)
-    if (live) return live
+    if (known && live) return live
     const storedId = this.resumedFrom.get(sessionId) ?? sessionId
     const persisted = readPersistedSession(cwd, storedId)
-    return persisted ? (persisted.engineId ?? 'claude') : undefined
+    return persisted ? (live ?? persisted.engineId ?? 'claude') : undefined
   }
 
   /** Whether a renderer hot-store snapshot still includes every finalized session turn. A turn or
@@ -3367,7 +3392,7 @@ export class EngineSessionManager {
   hotSessionSnapshotComplete(projectPath: string, savedAt: number | undefined): boolean {
     if (savedAt === undefined) return false
     const root = realpathOrSelf(projectPath)
-    for (const [sessionId, cwd] of this.projectDirs) {
+    for (const [sessionId, { projectRoot: cwd }] of this.sessionRoots.entries()) {
       if (realpathOrSelf(cwd) !== root) continue
       if (this.working.has(sessionId) || this.hasOwnedDelegation(sessionId)) return false
       // `savedAt` is the renderer's snapshot START, so same-millisecond events are conservatively
@@ -3408,7 +3433,7 @@ export class EngineSessionManager {
   /** Sibling-session names in this project the auto-titler must avoid — same list the renderer builds
    *  from its store; here it comes from the persisted per-project store (the phone reads from there). */
   private takenRemoteTitles(cwd: string, excludeId: string): string[] {
-    return (this.projectStore(cwd)?.sessions ?? [])
+    return (this.projectStoreReadOnly(cwd)?.sessions ?? [])
       .filter((s) => s.id !== excludeId)
       .map((s) => s.label?.trim())
       .filter((l): l is string => !isProvisionalSessionTitle(l))
@@ -3441,7 +3466,7 @@ export class EngineSessionManager {
       store.sessions.push({
         id: storedId,
         label,
-        cwd,
+        cwd: this.sessionRoots.get(storedId)?.workspaceRoot ?? cwd,
         userNamed: lock,
         items: [],
         ...(overview?.trim() ? { overview: overview.trim() } : {}),
@@ -3469,10 +3494,10 @@ export class EngineSessionManager {
    *  resume target) and any whose engine-side conversation is gone — Koda's store outlives the engine's
    *  (cleanup, sessions that died before their first turn), and offering one produces `--resume` → "No
    *  conversation found" → a fatal engine error on the phone. */
-  remoteHistory(): { id: string; label: string; projectPath: string; projectName: string; updatedAt: number }[] {
+  remoteHistory(projectPaths?: string[]): { id: string; label: string; projectPath: string; projectName: string; updatedAt: number }[] {
     const out: { id: string; label: string; projectPath: string; projectName: string; updatedAt: number }[] = []
-    for (const p of knownProjectPaths()) {
-      const stored = this.projectStore(p)
+    for (const p of projectPaths ?? knownProjectPaths()) {
+      const stored = this.projectStoreReadOnly(p)
       if (!stored) continue
       for (const s of stored.sessions) {
         if (this.sessions.has(s.id)) continue // already running → shown under "running", not "resume"
@@ -3502,7 +3527,7 @@ export class EngineSessionManager {
       const inflight = this.remoteStarts.get(chosen)
       if (inflight) return inflight
       if (this.sessions.has(chosen))
-        return this.startedFromRemote.has(chosen) && this.projectDirs.get(chosen) === projectPath
+        return this.startedFromRemote.has(chosen) && this.sessionRoots.get(chosen)?.projectRoot === projectPath
           ? { sessionId: chosen } // the re-send of a start that already landed
           : this.startNewRemote(projectPath) // live but not ours — mint a fresh id instead
       const p = this.spawnNewRemote(projectPath, chosen).finally(() => this.remoteStarts.delete(chosen))
@@ -3547,19 +3572,21 @@ export class EngineSessionManager {
       throw new Error('unknown session')
     // Resume with the pair the session was last running (persisted by the desktop) — without it the
     // respawn silently falls back to the account default model and clobbers the intent map.
-    const stored = this.projectStore(projectPath)?.sessions.find((s) => s.id === sessionId)
+    const stored = this.projectStoreReadOnly(projectPath)?.sessions.find((s) => s.id === sessionId)
+    if (!stored || !isAbsolute(stored.cwd)) throw new Error('unknown session')
+    const roots = this.sessionRoots.remember(sessionId, stored.cwd, projectPath)
     const { sessionId: id } = await this.start({
       sessionId,
-      cwd: projectPath,
-      model: stored?.model,
-      effort: stored?.effort,
-      engineId: stored?.engineId,
+      cwd: roots.workspaceRoot,
+      model: stored.model,
+      effort: stored.effort,
+      engineId: stored.engineId,
       // The blob the desktop persisted for this session — the engine's own reattach state.
-      resumeCursor: stored?.resumeCursor,
+      resumeCursor: stored.resumeCursor,
       // A phone attachment is sticky, while a true session end clears the in-memory counter. Seed
       // the respawn before SessionStarted is buffered so restored rows cannot restart at 1 and be
       // mistaken for already-rendered history.
-      replaySeq: stored?.replaySeq,
+      replaySeq: stored.replaySeq,
     })
     if (id !== sessionId) this.resumedFrom.set(id, sessionId) // so the phone can load the prior transcript
     this.startedFromRemote.add(id)
@@ -3568,15 +3595,15 @@ export class EngineSessionManager {
     // session's items are never persisted). Without this, the first turn after a resume makes the
     // buffer non-empty, so remoteTranscript's file fallback stops firing and a reopen would show ONLY
     // the new turn. Seeding happens before the resumed engine emits anything, so nothing can double.
-    if (!stored?.items?.length && !this.remoteEventLog.get(id)?.length) {
+    if (!stored.items?.length && !this.remoteEventLog.get(id)?.length) {
       const seed = normalizeReplaySequence(
-        readEngineConversationReplay(stored?.engineId, stored?.cwd || projectPath, sessionId, id),
+        readEngineConversationReplay(stored.engineId, roots.conversationRoot ?? stored.cwd, sessionId, id),
       )
       if (seed.length) {
         this.remoteEventLog.set(id, seed)
         this.remoteReplaySeq.set(id, seed.at(-1)?.replaySeq ?? 0)
         replaceRemoteReplay(
-          stored?.cwd || projectPath,
+          roots.workspaceRoot,
           sessionId,
           seed.map((entry) => ({ ...entry, sessionId })),
         )
@@ -3599,19 +3626,19 @@ export class EngineSessionManager {
     // desktop's same move (its sidebar archive also closes the tab). Windowed sessions forward to the
     // renderer, which owns the store AND the tab; headless ones are main's to end + write directly.
     if (this.sessions.has(sessionId)) {
-      const cwd = this.remoteCwd(sessionId)
-      if (projectPath && realpathOrSelf(projectPath) !== realpathOrSelf(cwd)) throw new Error('unknown session')
-      const win = windowForProject(realpathOrSelf(cwd))
+      const { projectRoot, workspaceRoot: cwd } = this.remoteRoots(sessionId)
+      if (projectPath && realpathOrSelf(projectPath) !== realpathOrSelf(projectRoot)) throw new Error('unknown session')
+      const win = windowForProject(realpathOrSelf(projectRoot))
       if (win && !win.isDestroyed()) {
         win.webContents.send(IpcChannels.sessionArchiveRequested, { sessionId })
         return
       }
       const storedId = this.resumedFrom.get(sessionId) ?? sessionId
-      const label = this.sessionLabel(sessionId, cwd) // read before dispose (it needs the live maps)
+      const label = this.sessionLabel(sessionId, projectRoot) // read before dispose (it needs the live maps)
       // Read the store BEFORE disposing: a throw here must still find the session live and untouched
       // (W4) — disposing first and discovering the store unreadable afterward made "nothing was
       // changed" a lie (the session was already ended).
-      const store = this.projectStore(cwd)
+      const store = this.projectStore(projectRoot)
       if (!store) throw new Error('the session store for this project could not be read — nothing was changed')
       // A headless session may have no persisted entry yet (its transcript lives in the replay log) —
       // archive a minimal one so it still lands in Settings → Archived sessions.
@@ -3648,7 +3675,7 @@ export class EngineSessionManager {
       // archiveSession writes the cold archive FIRST and only removes the hot-store row once that
       // write is durably confirmed (C2) — a throwing/failed archive must never delete the session from
       // both places.
-      if (!archiveSession(cwd, store, session, storedId))
+      if (!archiveSession(projectRoot, store, session, storedId))
         throw new Error("could not archive the session — it was ended, but it's still in your session list")
       return
     }
@@ -3677,21 +3704,21 @@ export class EngineSessionManager {
   renameRemote(sessionId: string, name: string): void {
     const label = name.trim()
     if (!label) throw new Error('name required')
-    const cwd = this.remoteCwd(sessionId) // throws on an unknown / not-live session
-    const win = windowForProject(realpathOrSelf(cwd))
+    const { projectRoot, workspaceRoot: cwd } = this.remoteRoots(sessionId) // throws on an unknown / not-live session
+    const win = windowForProject(realpathOrSelf(projectRoot))
     if (win && !win.isDestroyed()) {
       win.webContents.send(IpcChannels.sessionRenameRequested, { sessionId, name: label })
       return
     }
     const storedId = this.resumedFrom.get(sessionId) ?? sessionId
-    const store = this.projectStore(cwd)
+    const store = this.projectStore(projectRoot)
     if (!store) throw new Error('the session store for this project could not be read — nothing was changed')
     const existing = store.sessions.find((s) => s.id === storedId)
     if (existing) {
       existing.label = label
       existing.userNamed = true
     } else store.sessions.push({ id: storedId, label, cwd, userNamed: true, items: [] })
-    saveProjectSessions(cwd, store)
+    saveProjectSessions(projectRoot, store)
     this.deferredDreamLabels.delete(sessionId)
   }
 
@@ -3710,6 +3737,7 @@ export class EngineSessionManager {
       event.type === 'AssistantDelta' ||
       event.type === 'ThinkingDelta' ||
       event.type === 'ResumeCursorUpdated' ||
+      (event.type === 'ToolProgress' && event.elapsedSeconds !== undefined && !event.output) ||
       event.type === 'SessionCapabilitiesUpdated' ||
       // Queued-send chip state is ephemeral control state, not transcript: buffering it would resurrect a
       // phantom chip/draft after restart and drop attachment bytes into the durable replay sidecar.
@@ -3735,7 +3763,7 @@ export class EngineSessionManager {
     const logArr = this.remoteEventLog.get(entry.sessionId)
     if (logArr) logArr.push(recorded)
     else this.remoteEventLog.set(entry.sessionId, [recorded])
-    const cwd = this.projectDirs.get(entry.sessionId)
+    const cwd = this.sessionRoots.get(entry.sessionId)?.workspaceRoot
     if (!cwd) return recorded
     const storedId = this.resumedFrom.get(entry.sessionId) ?? entry.sessionId
     appendRemoteReplay(cwd, storedId, { ...recorded, sessionId: storedId })
@@ -3788,7 +3816,7 @@ export class EngineSessionManager {
 
   private rewriteRemoteReplay(sessionId: string): void {
     const entries = this.remoteEventLog.get(sessionId)
-    const cwd = this.projectDirs.get(sessionId)
+    const cwd = this.sessionRoots.get(sessionId)?.workspaceRoot
     if (!entries || !cwd) return
     const storedId = this.resumedFrom.get(sessionId) ?? sessionId
     replaceRemoteReplay(
@@ -4059,13 +4087,14 @@ export class EngineSessionManager {
       const ownedByRequester = owner?.win.id === windowId
       if (owner && !ownedByRequester) continue
       if (!owner && !this.remoteAttached.has(id)) continue
-      if (realpathOrSelf(this.projectDirs.get(id) ?? '') !== root) continue
+      const roots = this.sessionRoots.get(id)
+      if (!roots || realpathOrSelf(roots.projectRoot) !== root) continue
       if (!owner) addSessionToWindow(windowId, id)
-      const cwd = this.projectDirs.get(id) ?? projectPath
+      const cwd = roots.workspaceRoot
       // Carry the label this session already settled on (auto-title, substance retitle, or a phone
       // rename) so the renderer adopts it verbatim instead of regenerating a name the user has seen.
       const storedId = this.resumedFrom.get(id) ?? id
-      const stored = this.projectStore(cwd)?.sessions.find((x) => x.id === storedId)
+      const stored = this.projectStoreReadOnly(roots.projectRoot)?.sessions.find((x) => x.id === storedId)
       const storedLabel = stored?.label?.trim()
       const durableLockedLabel = stored?.userNamed && storedLabel ? storedLabel : undefined
       const pendingLabel = durableLockedLabel ? undefined : this.deferredDreamLabels.get(id)?.trim()
@@ -4125,7 +4154,7 @@ export class EngineSessionManager {
     // buffer — the same per-session event log the Mac desktop adopts through — which the phone reduces
     // into a transcript exactly like the live stream. Keyed by the LIVE id (the log is never remapped).
     let events = this.remoteEventLog.get(sessionId)
-    const fileCwd = this.projectDirs.get(sessionId) ?? found?.cwd ?? cwd
+    const fileCwd = this.sessionRoots.get(sessionId)?.conversationRoot ?? found?.cwd ?? cwd
     if (!events?.length && fileCwd) {
       const durable = normalizeReplaySequence(
         settleRestoredDelegationReplay(loadRemoteReplay(fileCwd, storeId, sessionId)),
@@ -4188,24 +4217,40 @@ export class EngineSessionManager {
 
   /** The project dir a live session runs in — the anchor for every remote git operation (the phone
    *  names a session, never a path, so it can only reach projects it's already inside). */
+  private remoteRoots(sessionId: string) {
+    const roots = this.sessionRoots.get(sessionId)
+    if (!roots || !this.remoteSessionList().some((s) => s.id === sessionId)) throw new Error('unknown session')
+    return roots
+  }
+
   private remoteCwd(sessionId: string): string {
-    const cwd = this.remoteSessionList().find((s) => s.id === sessionId)?.cwd
-    if (!cwd) throw new Error('unknown session')
-    return cwd
+    return this.remoteRoots(sessionId).workspaceRoot
   }
 
   /** Working-tree changes of the session's project — the phone's Stage list. */
   async remoteChanges(
     sessionId: string,
-  ): Promise<{ repo: boolean; files: unknown[]; truncated: boolean; hasPreview: boolean }> {
+    previewOnly = false,
+  ): Promise<{ repo: boolean; files: unknown[]; truncated: boolean; hasPreview: boolean; previewRevision?: string }> {
+    // Returning to a retained page only needs to know if its entry changed. Skip Git and
+    // completion reconciliation, and never accept a file path from the phone.
+    if (previewOnly) {
+      const previewRevision = await phonePreviewRevision(sessionId)
+      return { repo: false, files: [], truncated: false, hasPreview: !!previewRevision, previewRevision }
+    }
     // The Stage bar's other surface rides along: is there a live preview to open? (dev server / static
     // page). Lets the phone hide the Preview chip when there's nothing to show — same beat as the changes.
     const hasPreview = getSessionPreview(sessionId) != null
     const cwd = this.remoteCwd(sessionId)
-    await this.refreshCompletionStatesForProject(cwd)
-    const info = await detectRepo(cwd)
-    if (!info.isRepo) return { repo: false, files: [], truncated: false, hasPreview }
-    const { files, truncated } = await getStatus(cwd)
+    // Still reconciled on every Git-status refresh, but the reply no longer waits on it: it queues
+    // behind any running safety checkpoint on this project and its result is not part of this reply.
+    // The worst case is a completion chip one poll older than the file list.
+    void this.refreshCompletionStatesForProject(cwd).catch((err) =>
+      log.warn('completion', 'remote changes refresh failed', err instanceof Error ? err.message : err),
+    )
+    // One cheap probe beside the status read; the full detectRepo (4 spawns) only fed `isRepo` here.
+    const [repo, { files, truncated }] = await Promise.all([isInsideWorkTree(cwd), getStatus(cwd)])
+    if (!repo) return { repo: false, files: [], truncated: false, hasPreview }
     return { repo: true, files, truncated, hasPreview }
   }
 
@@ -4421,17 +4466,16 @@ export class EngineSessionManager {
     ref: { sessionId?: string; projectPath?: string },
   ): Promise<{ docs: { rel: string; name: string; mtimeMs: number; excerpt?: string }[] }> {
     const cwd = this.remoteRoot(ref)
-    const list = await listProjectDocs(cwd)
+    const list = await listProjectDocsWithExcerpts(cwd)
     const EXCERPTS = 24
     return {
-      docs: await Promise.all(
-        list.map(async (d, i) => ({
-          rel: d.rel,
-          name: d.name,
-          mtimeMs: d.mtimeMs,
-          ...(i < EXCERPTS ? { excerpt: await docExcerpt(cwd, d.rel) } : {}),
-        })),
-      ),
+      docs: list.map((d, i) => ({
+        rel: d.rel,
+        name: d.name,
+        mtimeMs: d.mtimeMs,
+        // The walk already head-read every kept doc; reuse it rather than re-reading the newest few.
+        ...(i < EXCERPTS && d.excerpt ? { excerpt: d.excerpt } : {}),
+      })),
     }
   }
 
@@ -4514,37 +4558,22 @@ export class EngineSessionManager {
   async previewFile(sessionId: string, relPath: string): Promise<{ url: string }> {
     const ctx = contextForSession(sessionId)
     if (!ctx || !ctx.projectPath) throw new Error('no project window for this session')
-    return showStaticPreview(ctx.win.id, ctx.projectPath, relPath, sessionId)
+    // The agent names paths from its own workspace, which is a worktree for an isolated session.
+    const fromRoot = this.sessionRoots.get(sessionId)?.workspaceRoot ?? ctx.projectPath
+    return showStaticPreview(ctx.win.id, ctx.projectPath, relPath, sessionId, fromRoot)
   }
 
-  /** The session's project root for the mini-app verbs. Unlike preview, no window is required — a
-   *  phone-started (windowless) session can run lifecycle verbs too; projectDirs has every session.
-   *  Realpath'd: containedReal returns realpath'd app dirs, and status computes project-relative ids
-   *  from this — a symlinked root (macOS loves these) would otherwise yield `../..`-shaped ids the
-   *  other verbs reject. */
+  /** The session's project root. Unlike preview, no window is required — a phone-started (windowless)
+   *  session can keep or star documents too; session roots has every session. Realpath'd so a symlinked
+   *  root (macOS loves these) compares equal to the paths derived from it. */
   private projectPathFor(sessionId: string): string {
-    const path = contextForSession(sessionId)?.projectPath ?? this.projectDirs.get(sessionId)
+    const path = this.sessionRoots.get(sessionId)?.projectRoot ?? contextForSession(sessionId)?.projectPath
     if (!path) throw new Error('no project for this session')
     try {
       return realpathSync(path)
     } catch {
       return path
     }
-  }
-
-  /** Resolve + contain a project-relative app folder for the mini-app verbs (mini-apps.ts stays
-   *  session-unaware; this is the session → project → dir seam, like startPreview's window dance). */
-  private appTarget(sessionId: string, relPath: string): { dir: string; projectPath: string } {
-    const projectPath = this.projectPathFor(sessionId)
-    const rel = relPath.replace(/^\/+/, '').trim()
-    if (!rel) throw new Error('path is required — the project-relative app folder, e.g. "apps/fitness"')
-    let dir: string
-    try {
-      dir = containedReal(projectPath, rel) // realpath: throws on escape OR missing — never leaks which
-    } catch {
-      throw new Error(`"${relPath}" is outside the project or doesn't exist`)
-    }
-    return { dir, projectPath }
   }
 
   /**
@@ -4575,6 +4604,17 @@ export class EngineSessionManager {
     }
   }
 
+  /** Same contract as `projectStore`, but the object is shared with other readers (see
+   *  `loadProjectSessionsShared`): lookups only, never edit and save it. */
+  private projectStoreReadOnly(projectPath: string): Readonly<PersistedSessions> | null {
+    try {
+      return loadProjectSessionsShared(projectPath) ?? { version: 3 as const, activeId: null, sessions: [] }
+    } catch (err) {
+      log.warn('sessions', 'project store unreadable — skipping this read/write', err instanceof Error ? err.message : err)
+      return null
+    }
+  }
+
   /** A project's persisted sessions for its window to rehydrate on boot (null when none). Backfills
    *  the recovery/resume dir map so a restored session's safety-git timeline resolves before its
    *  engine reattaches (recovery is sessionId-keyed and must work post-crash). Deliberately does NOT
@@ -4585,7 +4625,7 @@ export class EngineSessionManager {
     const persisted = loadProjectSessions(projectPath, report)
     if (persisted)
       for (const s of persisted.sessions) {
-        this.projectDirs.set(s.id, s.cwd)
+        if (isAbsolute(s.cwd)) this.sessionRoots.remember(s.id, s.cwd, projectPath)
         const liveReplay = this.remoteEventLog.get(s.id)
         const replay =
           liveReplay?.length
@@ -4627,10 +4667,41 @@ export class EngineSessionManager {
       : null
   }
 
+  /** Old hot/cold records may use a different cwd from their project. Only existing main-owned
+   * records can confer that authority. Renderer snapshots may repeat a path, never choose a new one. */
+  validateStoredWorkspaceRoots(project: string, rows: readonly { id: string; cwd: string }[]): void {
+    let archived: Map<string, string> | undefined
+    for (const row of rows) {
+      const known = this.sessionRoots.get(row.id)
+      if (known) {
+        if (String(known.projectRoot) !== project || String(known.workspaceRoot) !== row.cwd)
+          throw new Error('That session belongs to another workspace.')
+        continue
+      }
+      const stored = readPersistedSession(project, row.id)
+      if (stored) {
+        if (stored.cwd !== row.cwd) throw new Error('That session already has a recorded workspace.')
+        continue
+      }
+      archived ??= new Map(loadArchivedMetaBeforeMaintenance(project).map(meta => [meta.id, meta.cwd]))
+      if ((archived.get(row.id) ?? project) !== row.cwd) throw new Error('Unknown session workspace.')
+    }
+  }
+
+  /** A desktop archive restore removes its cold index row before reattaching or saving the hot row.
+   * Remember its trusted location while that metadata still exists. A body read alone cannot mint it. */
+  rememberArchivedWorkspace(project: string, id: string): void {
+    const meta = loadArchivedMetaBeforeMaintenance(project).find(row => row.id === id)
+    if (meta && isAbsolute(meta.cwd)) this.sessionRoots.remember(id, meta.cwd, project)
+  }
+
   /** Persist a project's open sessions + transcripts (keyed by the window's root, supplied by main). */
   persistProjectSessions(projectPath: string, data: PersistedSessions): boolean {
+    this.validateStoredWorkspaceRoots(projectPath, data.sessions)
     const saved = saveProjectSessions(projectPath, data)
-    for (const s of data.sessions) if (!this.projectDirs.has(s.id)) this.projectDirs.set(s.id, s.cwd)
+    if (saved) {
+      for (const s of data.sessions) if (isAbsolute(s.cwd)) this.sessionRoots.remember(s.id, s.cwd, projectPath)
+    }
     return saved
   }
 
@@ -4682,7 +4753,7 @@ export class EngineSessionManager {
     await reconcileDocShelfAfterRestore(projectDir, before)
     const notice = restoreNotice(target ? applyHumanizedLabels([target])[0] : null)
     const root = realpathOrSelf(projectDir)
-    for (const [sessionId, cwd] of this.projectDirs) {
+    for (const [sessionId, { workspaceRoot: cwd }] of this.sessionRoots.entries()) {
       if (sessionId === initiatorSessionId || realpathOrSelf(cwd) !== root) continue
       this.pendingRestoreNotices.set(sessionId, notice)
     }
@@ -4824,7 +4895,7 @@ export class EngineSessionManager {
       return
     }
     const key = `${sessionId}:${asideId}`
-    const cwd = this.projectDirs.get(sessionId)
+    const cwd = this.sessionRoots.get(sessionId)?.workspaceRoot
     if (!cwd) {
       this.sendAside(sessionId, asideId, 'error', 'that conversation is no longer available')
       return
@@ -4928,7 +4999,7 @@ export class EngineSessionManager {
     // in `representedSessionIds()` while its handle is missing, so the remote head keeps seeing the row
     // whose `working` the block below deliberately preserves.
     if (!this.recoveringBroker.has(sessionId) && !this.resumeMissRecovery.has(sessionId))
-      this.projectDirs.delete(sessionId)
+      this.sessionRoots.delete(sessionId)
     // A broker recovery replaces only the engine transport under the same logical session. Preserve
     // Dream discovery state across that respawn: exposing a deferred tidy or a hidden REM snapshot
     // during the reconnect would reopen the exact human-handoff race those sets close.
@@ -5032,7 +5103,7 @@ export class EngineSessionManager {
     this.usageProbe?.release()
     this.usageProbe = null
     await Promise.all(
-      [...this.projectDirs.keys()].map(async (id) => {
+      [...this.sessionRoots.keys()].map(async (id) => {
         try {
           await this.dispose(id)
         } finally {
@@ -5046,7 +5117,7 @@ export class EngineSessionManager {
   /**
    * The child exited (crash, interrupt, or our own dispose). Drop the live handle, then tear down
    * the session's broker state: cancel any pending "Ask me" approvals (so their promises don't leak
-   * and the renderer clears its prompts) and close the MCP transport. projectDirs is intact here,
+   * and the renderer clears its prompts) and close the MCP transport. session roots is intact here,
    * so the gate can still resolve the dir while cancelling.
    */
   private handleClose(sessionId: string, processGeneration?: symbol): void {
@@ -5108,7 +5179,7 @@ export class EngineSessionManager {
    */
   private async recoverResumeMiss(sessionId: string): Promise<void> {
     if (this.resumeMissRecovery.has(sessionId)) return
-    const cwd = this.projectDirs.get(sessionId)
+    const cwd = this.sessionRoots.get(sessionId)?.workspaceRoot
     if (!cwd) return
     this.resumeMissRecovery.add(sessionId)
     // The blob is dead. Drop it so the replacement can't be handed it back.
@@ -5206,7 +5277,7 @@ export class EngineSessionManager {
   private async recoverBroker(sessionId: string): Promise<void> {
     if (this.recoveringBroker.has(sessionId)) return // a respawn is already in flight
     if (!this.sessions.has(sessionId)) return // already gone (disposed / window closed)
-    const cwd = this.projectDirs.get(sessionId)
+    const cwd = this.sessionRoots.get(sessionId)?.workspaceRoot
     if (!cwd) return
     const prior = this.brokerRecovery.get(sessionId)
     const now = Date.now()
@@ -5312,7 +5383,7 @@ export class EngineSessionManager {
 
   /** Resolve a session's project dir for recovery — works post-crash, unlike require(). */
   private requireDir(sessionId: string): string {
-    const dir = this.projectDirs.get(sessionId)
+    const dir = this.sessionRoots.get(sessionId)?.workspaceRoot
     if (!dir) throw new Error(`unknown session: ${sessionId}`)
     return dir
   }
@@ -5323,13 +5394,14 @@ export class EngineSessionManager {
   private forwardProcessEvent(
     event: EngineEvent,
     processGeneration?: symbol,
+    apiBilled = false,
   ): EngineEvent | undefined {
     if (
       !processGeneration ||
       this.sessionGenerations.get(event.sessionId) !== processGeneration
     )
       return undefined
-    return this.forward(event)
+    return this.forward(event, apiBilled)
   }
 
   /**
@@ -5338,7 +5410,7 @@ export class EngineSessionManager {
    * the boundary — but contain a bad shape (safeParse), never throw out of the
    * stdout-drain callback chain that calls this.
    */
-  private forward(event: EngineEvent): EngineEvent | undefined {
+  private forward(event: EngineEvent, apiBilled = false): EngineEvent | undefined {
     // The driver asked its engine to reattach a conversation the engine no longer holds (a ghost store
     // entry, a cleared transcript, a thread deleted on the other side). Nothing on disk predicts this —
     // the engine is the only authority — so it is handled where it lands: restart the session clean and
@@ -5449,7 +5521,7 @@ export class EngineSessionManager {
     // completion to the renderer/phone, consume first-turn titling, reconcile task ownership, or wake
     // an unattended supervisor. The resumed child's TurnComplete owns all of those effects.
     if (event.type === 'TurnComplete' && brokerTransportTurnComplete) {
-      recordTurnUsage(event.models, event.costEstimate, this.sessionEngines.get(event.sessionId) ?? 'claude')
+      recordTurnUsage(event.models, event.costEstimate, this.sessionEngines.get(event.sessionId) ?? 'claude', apiBilled)
       this.noteEngineActivity(event.sessionId)
       if (Date.now() - this.lastUsagePoll >= USAGE_POLL_MIN_GAP_MS) void this.pollUsage()
       return undefined
@@ -5518,7 +5590,7 @@ export class EngineSessionManager {
         void this.nameSession({
           kind: 'regenerate',
           evidence: `${prompt.slice(0, 1500)}\n\nWhat the agent did:\n${reply}`,
-          currentTitle: this.projectStore(cwd)?.sessions.find((s) => s.id === storedId)?.label,
+          currentTitle: this.projectStoreReadOnly(cwd)?.sessions.find((s) => s.id === storedId)?.label,
           avoid: this.takenRemoteTitles(cwd, storedId),
         })
           .then(({ title, overview }) => {
@@ -5565,11 +5637,27 @@ export class EngineSessionManager {
         } else if (accepted?.cancelled) {
           this.settleStoppedContinuation(event.sessionId)
         } else {
-          this.sendTurn(event.sessionId, BROKER_RESUME_NUDGE, undefined, 'local', {
+          const sessionId = event.sessionId
+          const processGeneration = this.sessionGenerations.get(sessionId)
+          const held = this.pendingTurns.get(sessionId)
+          this.sendTurn(sessionId, BROKER_RESUME_NUDGE, undefined, 'local', {
             logicalContinuation: 'broker-recovery',
-          }).catch((err) =>
-            log.warn('broker', 'auto-resume turn failed', err instanceof Error ? err.message : err),
-          )
+          }).catch((err) => {
+            // A billing reset can invalidate this replacement before its recovery nudge. Settle the
+            // logical turn instead of leaving the UI busy forever, but never settle a newer owner.
+            const current = this.acceptedTurns.get(sessionId)
+            if (accepted ? current?.generation !== accepted.generation
+              : current || this.sessionGenerations.get(sessionId) !== processGeneration) return
+            if (current?.cancelled) {
+              this.settleStoppedContinuation(sessionId)
+              return
+            }
+            this.forward({
+              type: 'EngineError', sessionId, fatal: false, category: 'turnRejected',
+              message: `Koda couldn't resume this turn: ${err instanceof Error ? err.message : String(err)}`,
+            })
+            if (held) this.pendingTurns.set(sessionId, held)
+          })
         }
       }
     }
@@ -5582,7 +5670,7 @@ export class EngineSessionManager {
     // run a separate throwaway process and never reach here — a small deliberate cost the history
     // doesn't capture (so it can read slightly under the real account total if asides get heavy).
     if (event.type === 'TurnComplete')
-      recordTurnUsage(event.models, event.costEstimate, this.sessionEngines.get(event.sessionId) ?? 'claude')
+      recordTurnUsage(event.models, event.costEstimate, this.sessionEngines.get(event.sessionId) ?? 'claude', apiBilled)
 
     // Turn-end is engine activity too — the dream scheduler's quiet clock re-arms from the LAST
     // event of the day, not the last send (a long final turn shouldn't shorten the quiet window).
@@ -5662,7 +5750,7 @@ export class EngineSessionManager {
       return undefined
     }
     publishNeuralEvent(
-      this.projectDirs.get(parsed.data.sessionId),
+      this.sessionRoots.get(parsed.data.sessionId)?.workspaceRoot,
       parsed.data,
       this.sessionEngines.get(parsed.data.sessionId),
     )

@@ -1,11 +1,14 @@
+import type { SessionRootRegistry } from '../workspace/coordinator'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, describe, it, expect, vi } from 'vitest'
 import { checkpoint } from '../safety-git/checkpoint'
 import { ensureRepo } from '../safety-git/repo'
 import { loadRemoteReplay, purgeRemoteReplayProject } from '../remote-replay-store'
-import { purgeProjectSessions, saveProjectSessions } from '../session-store'
+import { purgeProjectSessions, readPersistedSession, saveProjectSessions } from '../session-store'
 import { addSessionToWindow, registerWindow, unregisterWindow } from '../window-registry'
 import { reconcileCompletionState } from '../completion-state'
 import {
@@ -20,6 +23,8 @@ import { latestReplayTurnFailure, transcriptFromReplay, turnFailureOf } from '@s
 import { EngineSessionManager } from './sessions'
 import type { ApprovalGate } from '../broker/gate'
 import { updateSettings } from '../settings'
+import * as settings from '../settings'
+import * as apiKeyStorage from '../api-key'
 
 describe('live safety-handle maintenance', () => {
   it('makes an explicit diff receipt carry this turn safety baseline', async () => {
@@ -27,14 +32,14 @@ describe('live safety-handle maintenance', () => {
     writeFileSync(join(cwd, 'a.ts'), 'export const a = 1\n')
     const checkpointId = 'c'.repeat(40)
     const mgr = new EngineSessionManager() as unknown as {
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       diffBaselines: Map<string, string>
       send: ReturnType<typeof vi.fn>
       presentFile: (sessionId: string, args: { path: string; view: 'diff' }) => Promise<unknown>
     }
     const sessionId = 'present-diff-session'
     try {
-      mgr.projectDirs.set(sessionId, cwd)
+      mgr.sessionRoots.remember(sessionId, cwd)
       mgr.send = vi.fn()
       await expect(mgr.presentFile(sessionId, { path: 'a.ts', view: 'diff' })).rejects.toThrow(
         'this turn has no safety checkpoint',
@@ -60,7 +65,7 @@ describe('live safety-handle maintenance', () => {
       | { kind: 'present-file'; id: string; sessionId: string; path: string; view: 'diff'; checkpointId: string }
       | { kind: 'turn-changes'; id: string; sessionId: string; checkpointId: string; files: []; complete: true; overlapObserved: false }
     const mgr = new EngineSessionManager() as unknown as {
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       diffBaselines: Map<string, string>
       completionTurns: Map<string, { cwd: string; safetyCommit: string | null }>
       projectMutationScopes: Set<{ cwd: string; sessionId: string; checkpointId: string }>
@@ -70,7 +75,7 @@ describe('live safety-handle maintenance', () => {
     }
     const sessionId = 'remap-session'
     try {
-      mgr.projectDirs.set(sessionId, cwd)
+      mgr.sessionRoots.remember(sessionId, cwd)
       mgr.diffBaselines.set(sessionId, oldId)
       mgr.completionTurns.set(sessionId, { cwd, safetyCommit: oldId })
       const scope = { cwd, sessionId, checkpointId: oldId }
@@ -107,7 +112,7 @@ describe('completion project-mutation boundary', () => {
       overlappingWriters: boolean
     }
     const mgr = new EngineSessionManager() as unknown as {
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       working: Set<string>
       completionTurns: Map<string, Turn>
       completionOverlaps: Set<string>
@@ -120,9 +125,9 @@ describe('completion project-mutation boundary', () => {
       mutationSeen: false,
       overlappingWriters: false,
     })
-    mgr.projectDirs.set('owner', '/tmp/project')
-    mgr.projectDirs.set('other', '/tmp/project')
-    mgr.projectDirs.set('late', '/tmp/project')
+    mgr.sessionRoots.remember('owner', '/tmp/project')
+    mgr.sessionRoots.remember('other', '/tmp/project')
+    mgr.sessionRoots.remember('late', '/tmp/project')
     mgr.working.add('owner')
     mgr.working.add('other')
     mgr.working.add('late')
@@ -138,12 +143,12 @@ describe('completion project-mutation boundary', () => {
 
   it('treats a human edit as an overlapping writer for every live turn', () => {
     const mgr = new EngineSessionManager() as unknown as {
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       working: Set<string>
       completionTurns: Map<string, { overlappingWriters: boolean }>
       noteProjectMutation: (cwd: string, owner: 'external') => void
     }
-    mgr.projectDirs.set('agent', '/tmp/project')
+    mgr.sessionRoots.remember('agent', '/tmp/project')
     mgr.working.add('agent')
     mgr.completionTurns.set('agent', { overlappingWriters: false })
 
@@ -195,7 +200,7 @@ describe('completion project-mutation boundary', () => {
     type Scope = { cwd: string; sessionId: string; checkpointId: string }
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, unknown>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       working: Set<string>
       completionStates: Map<string, { state: string; reason?: string }>
       safeCheckpointResult: (cwd: string, label: string) => Promise<{ id: string } | null>
@@ -207,8 +212,8 @@ describe('completion project-mutation boundary', () => {
       ) => Promise<{ overlapObserved: boolean; result: T }>
     }
     mgr.sessions.set('dream', {})
-    mgr.projectDirs.set('dream', '/tmp/koda-dream-owned-project')
-    mgr.projectDirs.set('other', '/tmp/koda-dream-owned-project')
+    mgr.sessionRoots.remember('dream', '/tmp/koda-dream-owned-project')
+    mgr.sessionRoots.remember('other', '/tmp/koda-dream-owned-project')
     mgr.safeCheckpointResult = vi.fn().mockResolvedValue({ id: 'before-dream' })
 
     const scope = await mgr.beginProjectMutationScope('dream', 'before overnight memory tidy')
@@ -286,7 +291,7 @@ describe('completion project-mutation boundary', () => {
   it('defers turn completion until the scheduler lands cleanup and its digest', async () => {
     type Scope = { cwd: string; sessionId: string; checkpointId: string }
     const mgr = new EngineSessionManager() as unknown as {
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       working: Set<string>
       safeCheckpointResult: (cwd: string, label: string) => Promise<{ id: string } | null>
       finishCompletionTurn: ReturnType<typeof vi.fn>
@@ -297,7 +302,7 @@ describe('completion project-mutation boundary', () => {
       ) => Promise<unknown>
       forward: (event: unknown) => unknown
     }
-    mgr.projectDirs.set('dream', '/tmp/koda-dream-finalization-project')
+    mgr.sessionRoots.remember('dream', '/tmp/koda-dream-finalization-project')
     mgr.working.add('dream')
     mgr.safeCheckpointResult = vi.fn().mockResolvedValue({ id: 'before-dream' })
     const scope = await mgr.beginProjectMutationScope('dream', 'before overnight memory tidy')
@@ -347,7 +352,7 @@ describe('completion project-mutation boundary', () => {
     }
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, { sendTurn: ReturnType<typeof vi.fn> }>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       working: Set<string>
       completionTurns: Map<string, Boundary>
       diffBaselines: Map<string, string>
@@ -366,7 +371,7 @@ describe('completion project-mutation boundary', () => {
       overlappingWriters: false,
     }
     mgr.sessions.set(sessionId, { sendTurn: vi.fn(() => true) })
-    mgr.projectDirs.set(sessionId, cwd)
+    mgr.sessionRoots.remember(sessionId, cwd)
     mgr.completionTurns.set(sessionId, boundary)
     mgr.safeCheckpointResult = vi.fn().mockResolvedValue({ id: 'before-turn-b' })
     mgr.finishCompletionTurn = vi.fn()
@@ -475,7 +480,7 @@ describe('completion project-mutation boundary', () => {
     type Boundary = { cwd: string; overlappingWriters: boolean; mutationSeen: boolean }
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, unknown>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       working: Set<string>
       recoveringBroker: Set<string>
       completionTurns: Map<string, Boundary>
@@ -484,8 +489,8 @@ describe('completion project-mutation boundary', () => {
     }
     const cwd = '/tmp/koda-broker-recovery-overlap'
     mgr.sessions.set('recovering', {})
-    mgr.projectDirs.set('recovering', cwd)
-    mgr.projectDirs.set('other', cwd)
+    mgr.sessionRoots.remember('recovering', cwd)
+    mgr.sessionRoots.remember('other', cwd)
     mgr.working.add('recovering')
     mgr.working.add('other')
     mgr.recoveringBroker.add('recovering')
@@ -508,7 +513,7 @@ describe('turn admission authority', () => {
   }
   type AdmissionManager = {
     sessions: Map<string, SessionStub>
-    projectDirs: Map<string, string>
+    sessionRoots: SessionRootRegistry
     working: Set<string>
     terminalAttention: Map<string, RemoteTerminalAttention>
     turnAdmissions: Map<string, { generation: number; cancelled: boolean }>
@@ -524,7 +529,14 @@ describe('turn admission authority', () => {
     gate: { pendingRequests: ReturnType<typeof vi.fn> }
     sessionModelEffort: Map<string, { model?: string; effort?: string }>
     sessionEngines: Map<string, 'claude' | 'codex'>
-    spawnedWith: Map<string, { model?: string; effort?: string; engineId: 'claude' | 'codex' }>
+    spawnedWith: Map<string, {
+      model?: string; effort?: string; engineId: 'claude' | 'codex'; apiKeyFingerprint?: string
+    }>
+    activateApiFallback: (until: number) => void
+    pendingWorkflowResults: Map<string, string[]>
+    resumeAfterReconnect: Map<string, number | undefined>
+    sideQuestions: Map<string, { cancel: () => void }>
+    apiActive: (engine?: 'claude' | 'codex') => boolean
     safeCheckpointResult: ReturnType<typeof vi.fn>
     start: (opts: {
       sessionId: string
@@ -593,6 +605,161 @@ describe('turn admission authority', () => {
     expect(send).toHaveBeenCalledWith('resume safely', undefined)
   })
 
+  describe('billing credential drift', () => {
+    const originalKey = 'fixture-key-one'
+    const replacementKey = 'fixture-key-two'
+    const fingerprint = (key: string) => createHash('sha256').update(key).digest('hex')
+
+    function billingFixture() {
+      const { mgr, send } = admissionManager()
+      const cwd = '/tmp/koda-admission-billing-drift'
+      const client = 'chat'
+      mgr.sessionRoots.remember(client, cwd)
+      mgr.sessionEngines.set(client, 'claude')
+      mgr.sessionModelEffort.set(client, { model: 'fable', effort: 'high' })
+      mgr.spawnedWith.set(client, {
+        model: 'fable', effort: 'high', engineId: 'claude',
+        apiKeyFingerprint: fingerprint(originalKey),
+      })
+      mgr.safeCheckpointResult = vi.fn().mockResolvedValue(null)
+      const initial = settings.loadSettings()
+      const billing = vi.spyOn(settings, 'loadSettings')
+        .mockReturnValue({ ...initial, billingMode: 'auto' })
+      const key = vi.spyOn(apiKeyStorage, 'getApiKey').mockReturnValue(originalKey)
+      const now = Date.now()
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+      mgr.activateApiFallback(now / 1000 + 60)
+      const replacementSend = vi.fn(() => true)
+      const start = vi.fn(async (opts: Parameters<AdmissionManager['start']>[0]) => {
+        const currentKey = mgr.apiActive('claude') ? apiKeyStorage.getApiKey() : null
+        mgr.spawnedWith.set(client, {
+          model: opts.model, effort: opts.effort, engineId: opts.engineId,
+          apiKeyFingerprint: currentKey ? fingerprint(currentKey) : undefined,
+        })
+        mgr.sessions.set(client, { sendTurn: replacementSend })
+        return { sessionId: client, cwd }
+      })
+      mgr.start = start
+      return {
+        mgr, send, start, replacementSend, now, clock, key, billing,
+        setMode: (mode: 'api' | 'subscription' | 'auto') =>
+          billing.mockReturnValue({ ...initial, billingMode: mode }),
+        restore: () => { billing.mockRestore(); key.mockRestore(); clock.mockRestore() },
+      }
+    }
+
+    it('resumes on the subscription after the approved fallback window expires', async () => {
+      const f = billingFixture()
+      try {
+        expect(f.mgr.apiActive()).toBe(true)
+        f.clock.mockReturnValue(f.now + 60_001)
+        expect(f.mgr.apiActive()).toBe(false)
+        await f.mgr.sendTurn('chat', 'continue')
+        expect(f.start).toHaveBeenCalledWith(expect.objectContaining({
+          sessionId: 'chat', model: 'fable', effort: 'high', engineId: 'claude',
+        }))
+        expect(f.send).not.toHaveBeenCalled()
+        expect(f.replacementSend).toHaveBeenCalledWith('continue', undefined)
+        expect(f.mgr.spawnedWith.get('chat')?.apiKeyFingerprint).toBeUndefined()
+      } finally { f.restore() }
+    })
+
+    it('reattaches when subscription-only is selected even before fallback expires', async () => {
+      const f = billingFixture()
+      try {
+        f.setMode('subscription')
+        await f.mgr.sendTurn('chat', 'continue')
+        expect(f.start).toHaveBeenCalledTimes(1)
+        expect(f.send).not.toHaveBeenCalled()
+        expect(f.replacementSend).toHaveBeenCalledTimes(1)
+        expect(f.mgr.spawnedWith.get('chat')?.apiKeyFingerprint).toBeUndefined()
+      } finally { f.restore() }
+    })
+
+    it('reattaches with a replaced API key while API billing stays selected', async () => {
+      const f = billingFixture()
+      try {
+        f.setMode('api')
+        f.key.mockReturnValue(replacementKey)
+        await f.mgr.sendTurn('chat', 'continue')
+        expect(f.start).toHaveBeenCalledTimes(1)
+        expect(f.send).not.toHaveBeenCalled()
+        expect(f.replacementSend).toHaveBeenCalledTimes(1)
+        expect(f.mgr.spawnedWith.get('chat')?.apiKeyFingerprint).toBe(fingerprint(replacementKey))
+      } finally { f.restore() }
+    })
+
+    it('retains a live process while the selected credential still matches', async () => {
+      const f = billingFixture()
+      try {
+        await f.mgr.sendTurn('chat', 'continue')
+        expect(f.start).not.toHaveBeenCalled()
+        expect(f.send).toHaveBeenCalledTimes(1)
+      } finally { f.restore() }
+    })
+
+    it('never sends on the old API key if the window expires during turn preparation', async () => {
+      const f = billingFixture()
+      try {
+        let enterCheckpoint!: () => void
+        let releaseCheckpoint!: () => void
+        const entered = new Promise<void>((resolve) => { enterCheckpoint = resolve })
+        const gate = new Promise<void>((resolve) => { releaseCheckpoint = resolve })
+        f.mgr.safeCheckpointResult = vi.fn(async () => {
+          enterCheckpoint()
+          await gate
+          return null
+        })
+        f.mgr.pendingWorkflowResults.set('chat', ['held workflow result'])
+        const sending = f.mgr.sendTurn('chat', 'continue')
+        await entered
+        f.clock.mockReturnValue(f.now + 60_001)
+        releaseCheckpoint()
+        await expect(sending).rejects.toThrow('billing changed')
+        expect(f.send).not.toHaveBeenCalled()
+        expect(f.mgr.working.has('chat')).toBe(false)
+        expect(f.mgr.turnAdmissions.has('chat')).toBe(false)
+        expect(f.mgr.pendingWorkflowResults.get('chat')).toEqual(['held workflow result'])
+        await f.mgr.sendTurn('chat', 'continue')
+        expect(f.replacementSend).toHaveBeenCalledWith('held workflow result\n\ncontinue', undefined)
+        expect(f.send).not.toHaveBeenCalled()
+      } finally { f.restore() }
+    })
+
+    it('does not cancel a live side question to replace a stale credential', async () => {
+      const f = billingFixture()
+      try {
+        const cancel = vi.fn()
+        f.mgr.sideQuestions.set('chat:aside', { cancel })
+        f.setMode('subscription')
+        await expect(f.mgr.sendTurn('chat', 'continue')).rejects.toThrow('side question is still running')
+        expect(f.send).not.toHaveBeenCalled()
+        expect(f.start).not.toHaveBeenCalled()
+        expect(cancel).not.toHaveBeenCalled()
+        expect(f.mgr.turnAdmissions.has('chat')).toBe(false)
+      } finally { f.restore() }
+    })
+
+    it('settles a broker recovery whose replacement credential expired before its nudge', async () => {
+      const f = billingFixture()
+      try {
+        f.mgr.working.add('chat')
+        const session = f.mgr.sessions.get('chat')!
+        f.mgr.acceptedTurns.set('chat', { generation: 7, session })
+        f.mgr.resumeAfterReconnect.set('chat', 7)
+        f.mgr.pendingTurns.set('chat', { engineText: 'original message' })
+        f.clock.mockReturnValue(f.now + 60_001)
+        // Match the real start() guard: the automatic recovery still owns the logical turn.
+        f.start.mockRejectedValueOnce(new Error('A turn is still running.'))
+        f.mgr.forward({ type: 'SessionStarted', sessionId: 'chat', model: 'fable', tools: [], cwd: '/tmp/koda-admission-billing-drift' })
+        await vi.waitFor(() => expect(f.mgr.working.has('chat')).toBe(false))
+        expect(f.send).not.toHaveBeenCalled()
+        expect(f.mgr.acceptedTurns.has('chat')).toBe(false)
+        expect(f.mgr.pendingTurns.get('chat')).toMatchObject({ engineText: 'original message' })
+      } finally { f.restore() }
+    })
+  })
+
   it('keeps one admission authoritative across drift realignment teardown and its awaited start', async () => {
     const mgr = new EngineSessionManager() as unknown as AdmissionManager
     const sessionId = 'chat'
@@ -600,7 +767,7 @@ describe('turn admission authority', () => {
     const replacementSend = vi.fn(() => true)
     const oldDispose = vi.fn(async () => mgr.handleClose(sessionId))
     mgr.sessions.set(sessionId, { sendTurn: vi.fn(() => true), dispose: oldDispose })
-    mgr.projectDirs.set(sessionId, cwd)
+    mgr.sessionRoots.remember(sessionId, cwd)
     mgr.sessionModelEffort.set(sessionId, { model: 'new-model', effort: 'high' })
     mgr.sessionEngines.set(sessionId, 'claude')
     mgr.spawnedWith.set(sessionId, { model: 'old-model', effort: 'low', engineId: 'claude' })
@@ -624,7 +791,7 @@ describe('turn admission authority', () => {
         engineId: opts.engineId,
       })
       mgr.sessions.set(sessionId, { sendTurn: replacementSend })
-      mgr.projectDirs.set(sessionId, cwd)
+      mgr.sessionRoots.remember(sessionId, cwd)
       return { sessionId, cwd }
     })
 
@@ -655,7 +822,7 @@ describe('turn admission authority', () => {
     const replacementSend = vi.fn(() => true)
     const oldDispose = vi.fn(async () => mgr.handleClose(sessionId))
     mgr.sessions.set(sessionId, { sendTurn: vi.fn(() => true), dispose: oldDispose })
-    mgr.projectDirs.set(sessionId, cwd)
+    mgr.sessionRoots.remember(sessionId, cwd)
     mgr.sessionModelEffort.set(sessionId, { model: 'intended-model', effort: 'high' })
     mgr.sessionEngines.set(sessionId, 'claude')
     mgr.spawnedWith.set(sessionId, { model: 'old-model', effort: 'low', engineId: 'claude' })
@@ -675,7 +842,7 @@ describe('turn admission authority', () => {
         engineId: opts.engineId,
       })
       mgr.sessions.set(sessionId, { sendTurn: replacementSend })
-      mgr.projectDirs.set(sessionId, cwd)
+      mgr.sessionRoots.remember(sessionId, cwd)
       markReplacementReady()
       await startGate
       return { sessionId, cwd }
@@ -701,7 +868,7 @@ describe('turn admission authority', () => {
     const replacementSend = vi.fn(() => true)
     const oldDispose = vi.fn(async () => mgr.handleClose(sessionId))
     mgr.sessions.set(sessionId, { sendTurn: vi.fn(() => true), dispose: oldDispose })
-    mgr.projectDirs.set(sessionId, cwd)
+    mgr.sessionRoots.remember(sessionId, cwd)
     mgr.sessionModelEffort.set(sessionId, { model: 'new-model', effort: 'high' })
     mgr.sessionEngines.set(sessionId, 'claude')
     mgr.spawnedWith.set(sessionId, { model: 'old-model', effort: 'low', engineId: 'claude' })
@@ -722,7 +889,7 @@ describe('turn admission authority', () => {
         engineId: opts.engineId,
       })
       mgr.sessions.set(sessionId, { sendTurn: replacementSend, interrupt: vi.fn() })
-      mgr.projectDirs.set(sessionId, cwd)
+      mgr.sessionRoots.remember(sessionId, cwd)
       return { sessionId, cwd }
     })
 
@@ -746,7 +913,7 @@ describe('turn admission authority', () => {
     const send = vi.fn(() => true)
     const interrupt = vi.fn()
     mgr.sessions.set(sessionId, { sendTurn: send, interrupt })
-    mgr.projectDirs.set(sessionId, cwd)
+    mgr.sessionRoots.remember(sessionId, cwd)
 
     let markCheckpointEntered!: () => void
     let releaseCheckpoint!: () => void
@@ -908,7 +1075,7 @@ describe('turn admission authority', () => {
     }
     const sessionId = 'chat'
     mgr.sessions.set(sessionId, { sendTurn: vi.fn(() => true) })
-    mgr.projectDirs.set(sessionId, '/tmp/koda-plan-replacement')
+    mgr.sessionRoots.remember(sessionId, '/tmp/koda-plan-replacement')
     mgr.resumeCursors.set(sessionId, { engine: 'claude', resumable: true, data: { sessionId } })
 
     let markStarted!: () => void
@@ -945,7 +1112,7 @@ describe('turn admission authority', () => {
     const sessionId = 'chat'
     const cwd = '/tmp/koda-model-replacement'
     mgr.sessions.set(sessionId, { sendTurn: vi.fn(() => true) })
-    mgr.projectDirs.set(sessionId, cwd)
+    mgr.sessionRoots.remember(sessionId, cwd)
     mgr.sessionModelEffort.set(sessionId, { model: 'old-model', effort: 'low' })
     mgr.sessionEngines.set(sessionId, 'claude')
     mgr.remoteEventLog.set(sessionId, [{ type: 'RemoteUserTurn', sessionId, text: 'hello' }])
@@ -990,6 +1157,64 @@ describe('turn admission authority', () => {
     expect(mgr.pendingTurns.has(sessionId)).toBe(false)
     expect(mgr.turnAdmissions.has(sessionId)).toBe(false)
     expect(mgr.maybeFinishCompletionTurn).toHaveBeenCalledWith(sessionId)
+  })
+
+  it('releases a failed preflight so the same chat can retry', async () => {
+    const { mgr, send } = admissionManager()
+    mgr.sessionRoots.remember('chat', '/tmp/koda-failed-preflight')
+    const failure = new Error('checkpoint preparation failed')
+    mgr.safeCheckpointResult = vi.fn().mockRejectedValueOnce(failure).mockResolvedValue(null)
+    mgr.maybeFinishCompletionTurn = vi.fn()
+
+    await expect(mgr.sendTurn('chat', 'first attempt')).rejects.toBe(failure)
+    expect(send).not.toHaveBeenCalled()
+    expect(mgr.working.has('chat')).toBe(false)
+    expect(mgr.turnAdmissions.has('chat')).toBe(false)
+
+    await mgr.sendTurn('chat', 'retry')
+    expect(send).toHaveBeenCalledOnce()
+    expect(send).toHaveBeenCalledWith('retry', undefined)
+    expect(mgr.turnAdmissions.has('chat')).toBe(false)
+  })
+
+  it('does not let an old preflight failure clear a successor turn', async () => {
+    const { mgr, send } = admissionManager()
+    mgr.sessionRoots.remember('chat', '/tmp/koda-stale-preflight')
+    let rejectCheckpoint!: (error: Error) => void
+    let entered!: () => void
+    const checkpointEntered = new Promise<void>((resolve) => { entered = resolve })
+    mgr.safeCheckpointResult = vi.fn(() => {
+      entered()
+      return new Promise<null>((_resolve, reject) => { rejectCheckpoint = reject })
+    })
+    const failed = mgr.sendTurn('chat', 'old attempt')
+    const failure = new Error('old checkpoint failed')
+    const rejected = expect(failed).rejects.toBe(failure)
+    await checkpointEntered
+
+    mgr.handleClose('chat')
+    mgr.forgetSession('chat')
+    mgr.sessionRoots.delete('chat')
+    mgr.sessions.set('chat', { sendTurn: send })
+    await mgr.sendTurn('chat', 'successor')
+    const accepted = mgr.acceptedTurns.get('chat')
+    rejectCheckpoint(failure)
+    await rejected
+
+    expect(mgr.working.has('chat')).toBe(true)
+    expect(mgr.acceptedTurns.get('chat')).toBe(accepted)
+    expect(mgr.pendingTurns.has('chat')).toBe(true)
+    expect(send).toHaveBeenCalledOnce()
+  })
+
+  it('accepts follow-ups after a completed turn without a restart', async () => {
+    const { mgr, send } = admissionManager()
+    await mgr.sendTurn('chat', 'first turn')
+    mgr.forward({ type: 'TurnComplete', sessionId: 'chat', stopReason: 'success' })
+    await mgr.sendTurn('chat', 'follow-up')
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(mgr.turnAdmissions.has('chat')).toBe(false)
+    expect(mgr.working.has('chat')).toBe(true)
   })
 
   it('clears an abandoned admission when the logical session truly ends', () => {
@@ -1219,7 +1444,7 @@ describe('remote turn attachment provenance', () => {
         interrupt?: ReturnType<typeof vi.fn>
       }
     >
-    projectDirs: Map<string, string>
+    sessionRoots: SessionRootRegistry
     working: Set<string>
     acceptedTurns: Map<string, { generation: number; cancelled: boolean; session: unknown }>
     pendingTurns: Map<string, HeldTurn>
@@ -1575,7 +1800,7 @@ describe('remote turn attachment provenance', () => {
     let releaseCheckpoint!: () => void
     const checkpointStarted = new Promise<void>((resolve) => { markCheckpointStarted = resolve })
     const checkpointGate = new Promise<void>((resolve) => { releaseCheckpoint = resolve })
-    mgr.projectDirs.set('headless', '/tmp/koda-remote-retry-preflight')
+    mgr.sessionRoots.remember('headless', '/tmp/koda-remote-retry-preflight')
     mgr.safeCheckpointResult = vi.fn(async () => {
       markCheckpointStarted()
       await checkpointGate
@@ -1607,7 +1832,7 @@ describe('remote turn attachment provenance', () => {
     // the point of the change: the session comes back the moment the user asks, not when an engine event
     // that may never arrive says so. Reaching this receipt at all also proves the stopped-turn admission
     // guard does not over-block — B never reached the engine, so there is no abort to wait out.
-    mgr.projectDirs.delete('headless')
+    mgr.sessionRoots.delete('headless')
     await expect(
       mgr.sendTurn('headless', 'inspect', [attachment], 'remote', {
         attemptId: 'attempt-b',
@@ -1980,13 +2205,13 @@ describe('remote turn attachment provenance', () => {
       },
     })
     const boundary = { cwd }
-    mgr.projectDirs.set(sessionId, cwd)
+    mgr.sessionRoots.remember(sessionId, cwd)
     mgr.completionTurns.set(sessionId, boundary)
     mgr.turnReplies.set(sessionId, 'partial answer from the stale child')
     mgr.start = vi.fn(async () => {
       await mgr.dispose(sessionId)
       mgr.sessions.set(sessionId, { sendTurn: replacementSend })
-      mgr.projectDirs.set(sessionId, cwd)
+      mgr.sessionRoots.remember(sessionId, cwd)
       return { sessionId, cwd }
     })
 
@@ -2053,7 +2278,7 @@ describe('remote turn attachment provenance', () => {
       },
     }
     mgr.sessions.set(sessionId, oldSession)
-    mgr.projectDirs.set(sessionId, cwd)
+    mgr.sessionRoots.remember(sessionId, cwd)
     mgr.working.add(sessionId)
     mgr.acceptedTurns.set(sessionId, accepted)
     mgr.pendingTurns.set(sessionId, held)
@@ -2077,7 +2302,7 @@ describe('remote turn attachment provenance', () => {
       enteredStart()
       await startGate
       mgr.sessions.set(sessionId, { sendTurn: replacementSend, interrupt: vi.fn() })
-      mgr.projectDirs.set(sessionId, cwd)
+      mgr.sessionRoots.remember(sessionId, cwd)
       return { sessionId, cwd }
     })
 
@@ -2100,7 +2325,7 @@ describe('remote turn attachment provenance', () => {
     expect(mgr.armedRestoreNotices.has(sessionId)).toBe(false)
 
     // The stopped replacement never read the restore instruction. Its next genuine turn still must.
-    mgr.projectDirs.delete(sessionId)
+    mgr.sessionRoots.delete(sessionId)
     await mgr.sendTurn(sessionId, 'next message')
     expect(replacementSend).toHaveBeenCalledTimes(1)
     expect(replacementSend).toHaveBeenCalledWith(`${restoreNotice}\n\nnext message`, undefined)
@@ -2228,7 +2453,7 @@ describe('remote turn attachment provenance', () => {
 describe('remote session labels', () => {
   type LabelManager = {
     sessions: Map<string, { sendTurn: ReturnType<typeof vi.fn> }>
-    projectDirs: Map<string, string>
+    sessionRoots: SessionRootRegistry
     remoteEventLog: Map<string, ReplayEntry[]>
     sendTurn: (sessionId: string, text: string) => Promise<unknown>
     titleRemoteSession: (sessionId: string, cwd: string, text: string) => void
@@ -2243,7 +2468,7 @@ describe('remote session labels', () => {
     try {
       mgr.sessions.set(sessionId, { sendTurn: vi.fn(() => true) })
       await mgr.sendTurn(sessionId, 'Restore the missing session names in previews')
-      mgr.projectDirs.set(sessionId, cwd)
+      mgr.sessionRoots.remember(sessionId, cwd)
 
       expect(mgr.remoteEventLog.has(sessionId)).toBe(false)
       expect(mgr.remoteSessionList()).toContainEqual(
@@ -2277,7 +2502,7 @@ describe('remote session labels', () => {
         ],
       })
       mgr.sessions.set(sessionId, { sendTurn: vi.fn(() => true) })
-      mgr.projectDirs.set(sessionId, cwd)
+      mgr.sessionRoots.remember(sessionId, cwd)
 
       expect(mgr.remoteSessionList()).toContainEqual(
         expect.objectContaining({
@@ -2341,7 +2566,7 @@ describe('phone-started session titles', () => {
     const desktopId = '2fe14ca1-f908-444a-915f-64c90a520d9c'
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, unknown>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       remoteAttached: Set<string>
       remoteProjectList: () => Array<{ path: string }>
       start: (opts: Record<string, unknown>) => Promise<{ sessionId: string }>
@@ -2350,7 +2575,7 @@ describe('phone-started session titles', () => {
       startNewRemote: (projectPath: string, sessionId?: string) => Promise<{ sessionId: string }>
     }
     mgr.sessions.set(desktopId, {})
-    mgr.projectDirs.set(desktopId, '/tmp/project')
+    mgr.sessionRoots.remember(desktopId, '/tmp/project')
     mgr.remoteAttached.add(desktopId)
     mgr.remoteProjectList = vi.fn(() => [{ path: '/tmp/project' }])
     mgr.start = vi.fn(async () => ({ sessionId: 'phone-fresh' }))
@@ -2436,7 +2661,7 @@ describe('hidden read-only Dream session', () => {
   it('keeps a tidy out of both live discovery and persisted hydration until reveal', async () => {
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, unknown>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       start: (args: { sessionId?: string }) => Promise<{ sessionId: string }>
       attachRemote: (id: string) => void
       notifyDesktopOfHeadless: (cwd: string) => void
@@ -2469,7 +2694,7 @@ describe('hidden read-only Dream session', () => {
 
       // The real start() owns these maps; the focused fake supplies them before exercising reveal.
       mgr.sessions.set(id, {})
-      mgr.projectDirs.set(id, cwd)
+      mgr.sessionRoots.remember(id, cwd)
       mgr.revealDreamSession(id)
 
       expect(mgr.deferredDreamVisibility.has(id)).toBe(false)
@@ -2487,7 +2712,7 @@ describe('hidden read-only Dream session', () => {
   it('lets a live project window adopt the locked Dream label and complete replay without a competing store write', async () => {
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, { sendTurn: ReturnType<typeof vi.fn> }>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       start: (args: { sessionId?: string }) => Promise<{ sessionId: string }>
       safeCheckpointResult: ReturnType<typeof vi.fn>
       startDreamSession: (
@@ -2528,7 +2753,7 @@ describe('hidden read-only Dream session', () => {
         deferVisibility: true,
       })
       mgr.sessions.set(sessionId, { sendTurn: vi.fn() })
-      mgr.projectDirs.set(sessionId, cwd)
+      mgr.sessionRoots.remember(sessionId, cwd)
 
       await mgr.sendTurn(sessionId, 'Tidy the project memory.')
       mgr.forward({ type: 'AssistantBlock', sessionId, markdown: 'Memory tidy complete.' })
@@ -2597,7 +2822,7 @@ describe('hidden read-only Dream session', () => {
   it('leaves no persisted row when a deferred tidy ends before reveal', async () => {
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, { dispose: () => Promise<void> }>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       start: (args: { sessionId?: string }) => Promise<{ sessionId: string }>
       deferredDreamVisibility: Set<string>
       startDreamSession: (
@@ -2617,7 +2842,7 @@ describe('hidden read-only Dream session', () => {
         deferVisibility: true,
       })
       mgr.sessions.set(sessionId, { dispose: vi.fn().mockResolvedValue(undefined) })
-      mgr.projectDirs.set(sessionId, cwd)
+      mgr.sessionRoots.remember(sessionId, cwd)
 
       await mgr.dispose(sessionId)
       mgr.forgetSession(sessionId)
@@ -2632,7 +2857,7 @@ describe('hidden read-only Dream session', () => {
 
   it('releases the hidden identity and start metadata when both engine starts fail', async () => {
     const mgr = new EngineSessionManager() as unknown as {
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       dreamSessions: Set<string>
       deferredDreamVisibility: Set<string>
       start: (args: { cwd?: string; sessionId?: string }) => Promise<{ sessionId: string }>
@@ -2643,7 +2868,7 @@ describe('hidden read-only Dream session', () => {
       ) => Promise<{ sessionId: string }>
     }
     mgr.start = vi.fn(async ({ cwd, sessionId }) => {
-      mgr.projectDirs.set(sessionId!, cwd!) // mirror the intent maps a real partial start may leave
+      mgr.sessionRoots.remember(sessionId!, cwd!) // mirror the intent maps a real partial start may leave
       throw new Error('engine unavailable')
     })
 
@@ -2657,7 +2882,7 @@ describe('hidden read-only Dream session', () => {
     expect(mgr.start).toHaveBeenCalledTimes(2)
     expect(mgr.dreamSessions.size).toBe(0)
     expect(mgr.deferredDreamVisibility.size).toBe(0)
-    expect(mgr.projectDirs.size).toBe(0)
+    expect([...mgr.sessionRoots.keys()].length).toBe(0)
   })
 })
 
@@ -2682,7 +2907,7 @@ describe('recoverBroker: plan posture survives the respawn', () => {
           interrupt?: ReturnType<typeof vi.fn>
         }
       >
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       working: Set<string>
       acceptedTurns: Map<string, { generation: number; cancelled: boolean; session: unknown }>
       pendingTurns: Map<
@@ -2701,7 +2926,7 @@ describe('recoverBroker: plan posture survives the respawn', () => {
     const replacementSend = vi.fn(() => true)
     const accepted = { generation: 73, cancelled: false, session: oldSession }
     mgr.sessions.set(sessionId, oldSession)
-    mgr.projectDirs.set(sessionId, cwd)
+    mgr.sessionRoots.remember(sessionId, cwd)
     mgr.working.add(sessionId)
     mgr.acceptedTurns.set(sessionId, accepted)
     mgr.pendingTurns.set(sessionId, {
@@ -2724,7 +2949,7 @@ describe('recoverBroker: plan posture survives the respawn', () => {
       enteredStart()
       await startGate
       mgr.sessions.set(sessionId, { sendTurn: replacementSend, interrupt: vi.fn() })
-      mgr.projectDirs.set(sessionId, cwd)
+      mgr.sessionRoots.remember(sessionId, cwd)
       return { sessionId, cwd }
     })
 
@@ -2751,14 +2976,14 @@ describe('recoverBroker: plan posture survives the respawn', () => {
   it('reads the gate\'s real mode and asks the respawn for planMode: true', async () => {
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, unknown>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       gate: { setSessionMode: (id: string, mode: string) => void }
       start: (...args: unknown[]) => Promise<{ sessionId: string; cwd: string }>
       recoverBroker: (sessionId: string) => Promise<void>
     }
     const sessionId = 'sess-plan'
     mgr.sessions.set(sessionId, {}) // recoverBroker only checks `.has`; the fake child is never touched
-    mgr.projectDirs.set(sessionId, '/tmp/koda-test-project')
+    mgr.sessionRoots.remember(sessionId, '/tmp/koda-test-project')
     mgr.gate.setSessionMode(sessionId, 'plan')
 
     const startSpy = vi.fn().mockResolvedValue({ sessionId, cwd: '/tmp/koda-test-project' })
@@ -2775,14 +3000,14 @@ describe('recoverBroker: plan posture survives the respawn', () => {
   it('does not force plan mode when the session is not in Plan posture', async () => {
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, unknown>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       gate: { setSessionMode: (id: string, mode: string) => void }
       start: (...args: unknown[]) => Promise<{ sessionId: string; cwd: string }>
       recoverBroker: (sessionId: string) => Promise<void>
     }
     const sessionId = 'sess-auto'
     mgr.sessions.set(sessionId, {})
-    mgr.projectDirs.set(sessionId, '/tmp/koda-test-project')
+    mgr.sessionRoots.remember(sessionId, '/tmp/koda-test-project')
     mgr.gate.setSessionMode(sessionId, 'auto')
 
     const startSpy = vi.fn().mockResolvedValue({ sessionId, cwd: '/tmp/koda-test-project' })
@@ -2805,7 +3030,7 @@ describe('recoverBroker: plan posture survives the respawn', () => {
     }
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, { sendTurn: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn> }>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       completionTurns: Map<string, Boundary>
       diffBaselines: Map<string, string>
       turnReplies: Map<string, string>
@@ -2827,7 +3052,7 @@ describe('recoverBroker: plan posture survives the respawn', () => {
       overlappingWriters: false,
     }
     mgr.sessions.set(sessionId, { sendTurn: engineSend, dispose: engineDispose })
-    mgr.projectDirs.set(sessionId, cwd)
+    mgr.sessionRoots.remember(sessionId, cwd)
     mgr.completionTurns.set(sessionId, boundary)
     mgr.diffBaselines.set(sessionId, 'pre-human-turn')
     mgr.turnReplies.set(sessionId, 'Work completed before the broker drop.')
@@ -2837,7 +3062,7 @@ describe('recoverBroker: plan posture survives the respawn', () => {
       // reply accumulated by this still-live logical turn.
       await mgr.dispose(sessionId)
       mgr.sessions.set(sessionId, { sendTurn: engineSend, dispose: engineDispose })
-      mgr.projectDirs.set(sessionId, cwd)
+      mgr.sessionRoots.remember(sessionId, cwd)
       return { sessionId, cwd }
     })
 
@@ -2903,14 +3128,14 @@ describe('adoptHeadlessForWindow pins the gate posture (W4)', () => {
   it('creates an explicit per-session entry immune to a later default-mode change', () => {
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, unknown>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       remoteAttached: Set<string>
       gate: { setDefaultMode: (mode: string) => void; getSessionMode: (id: string) => string }
       adoptHeadlessForWindow: (windowId: number, projectPath: string) => Array<{ id: string; approvalMode: string }>
     }
     const sessionId = 'sess-dream'
     mgr.sessions.set(sessionId, {})
-    mgr.projectDirs.set(sessionId, '/tmp/koda-test-project')
+    mgr.sessionRoots.remember(sessionId, '/tmp/koda-test-project')
     mgr.remoteAttached.add(sessionId)
     // The posture in effect when this session started (a dream, or a phone kickoff) — never explicitly
     // set on the session itself.
@@ -2938,7 +3163,7 @@ describe('adoptHeadlessForWindow pins the gate posture (W4)', () => {
     addSessionToWindow(windowId, 'local-live')
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, unknown>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       working: Set<string>
       activeSubagents: Map<string, Map<string, Record<string, unknown>>>
       workflowWatchers: Map<
@@ -2963,7 +3188,7 @@ describe('adoptHeadlessForWindow pins the gate posture (W4)', () => {
     }
     try {
       mgr.sessions.set('local-live', {})
-      mgr.projectDirs.set('local-live', projectPath)
+      mgr.sessionRoots.remember('local-live', projectPath)
       mgr.working.add('local-live')
       mgr.activeSubagents.set(
         'local-live',
@@ -3027,7 +3252,7 @@ describe('adoptHeadlessForWindow pins the gate posture (W4)', () => {
     addSessionToWindow(windowId, 'desktop-live')
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, unknown>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       remoteAttached: Set<string>
       startedFromRemote: Set<string>
       adoptHeadlessForWindow: (
@@ -3037,11 +3262,11 @@ describe('adoptHeadlessForWindow pins the gate posture (W4)', () => {
     }
     try {
       mgr.sessions.set('desktop-live', {})
-      mgr.projectDirs.set('desktop-live', projectPath)
+      mgr.sessionRoots.remember('desktop-live', projectPath)
       // A phone may join this desktop-created session; that only changes its survival policy.
       mgr.remoteAttached.add('desktop-live')
       mgr.sessions.set('phone-live', {})
-      mgr.projectDirs.set('phone-live', projectPath)
+      mgr.sessionRoots.remember('phone-live', projectPath)
       mgr.remoteAttached.add('phone-live')
       mgr.startedFromRemote.add('phone-live')
 
@@ -3114,13 +3339,13 @@ describe('remote replay identity after an archive restore', () => {
 
   it('seeds the next sequence from the restored persisted cursor when the sidecar is gone', () => {
     const mgr = new EngineSessionManager() as unknown as {
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       remoteReplaySeq: Map<string, number>
-      projectStore: (cwd: string) => { sessions: Array<{ id: string; replaySeq?: number }> }
+      projectStoreReadOnly: (cwd: string) => { sessions: Array<{ id: string; replaySeq?: number }> }
       attachRemote: (sessionId: string) => void
     }
-    mgr.projectDirs.set('restored', '/tmp/koda-restored-project')
-    mgr.projectStore = vi.fn(() => ({ sessions: [{ id: 'restored', replaySeq: 12 }] }))
+    mgr.sessionRoots.remember('restored', '/tmp/koda-restored-project')
+    mgr.projectStoreReadOnly = vi.fn(() => ({ sessions: [{ id: 'restored', replaySeq: 12 }] }))
 
     mgr.attachRemote('restored')
 
@@ -3132,8 +3357,8 @@ describe('remote replay identity after an archive restore', () => {
       remoteAttached: Set<string>
       startedFromRemote: Set<string>
       remoteHistory: () => Array<{ id: string; projectPath: string }>
-      projectStore: (cwd: string) => {
-        sessions: Array<{ id: string; replaySeq?: number; items: unknown[] }>
+      projectStoreReadOnly: (cwd: string) => {
+        sessions: Array<{ id: string; cwd: string; replaySeq?: number; items: unknown[] }>
       }
       start: (opts: Record<string, unknown>) => Promise<{ sessionId: string; cwd: string }>
       attachRemote: (sessionId: string) => void
@@ -3141,8 +3366,8 @@ describe('remote replay identity after an archive restore', () => {
     }
     mgr.remoteAttached.add('restored')
     mgr.remoteHistory = vi.fn(() => [{ id: 'restored', projectPath: '/tmp/koda-restored-project' }])
-    mgr.projectStore = vi.fn(() => ({
-      sessions: [{ id: 'restored', replaySeq: 50, items: [{}] }],
+    mgr.projectStoreReadOnly = vi.fn(() => ({
+      sessions: [{ id: 'restored', cwd: '/tmp/koda-restored-project', replaySeq: 50, items: [{}] }],
     }))
     mgr.start = vi.fn(async () => ({ sessionId: 'restored', cwd: '/tmp/koda-restored-project' }))
     mgr.attachRemote = vi.fn()
@@ -3153,10 +3378,55 @@ describe('remote replay identity after an archive restore', () => {
     expect(mgr.startedFromRemote.has('restored')).toBe(true)
   })
 
+  it.each([false, true])('resumes a phone chat in its recorded checkout (desktop hydrated: %s)', async (warm) => {
+    const project = realpathSync(mkdtempSync(join(tmpdir(), 'koda-phone-project-')))
+    const checkout = realpathSync(mkdtempSync(join(tmpdir(), 'koda-phone-checkout-')))
+    const sessionId = 'recorded-phone-chat'
+    const mgr = new EngineSessionManager()
+    const windowId = 814_336
+    try {
+      const label = 'Recorded checkout'
+      expect(saveProjectSessions(project, {
+        version: 3, activeId: sessionId,
+        sessions: [{ id: sessionId, label, cwd: checkout, items: [], replaySeq: 12 }],
+      })).toBe(true)
+      if (warm) mgr.loadSessionsForProject(project)
+      vi.spyOn(mgr, 'remoteHistory').mockReturnValue([
+        { id: sessionId, label, projectPath: project, projectName: 'project', updatedAt: 0 },
+      ])
+      const start = vi.spyOn(mgr, 'start').mockResolvedValue({ sessionId, cwd: checkout })
+      await mgr.resumeRemote(sessionId, project)
+      expect(start).toHaveBeenCalledWith(expect.objectContaining({ sessionId, cwd: checkout, replaySeq: 12 }))
+      expect(mgr.sessionWorkspaceForProject(sessionId, project)).toBe(checkout)
+
+      // The phone lists this chat under the project. Its files stay in the original checkout.
+      const internals = mgr as unknown as { sessions: Map<string, unknown>; remoteCwd: (id: string) => string }
+      internals.sessions.set(sessionId, {})
+      expect(mgr.remoteSessionList()).toContainEqual(expect.objectContaining({ id: sessionId, label, cwd: project }))
+      expect(internals.remoteCwd(sessionId)).toBe(checkout)
+      mgr.setSessionModelEffort(sessionId, { model: 'chosen-model', effort: 'high' })
+      expect(readPersistedSession(project, sessionId)).toMatchObject({ cwd: checkout, model: 'chosen-model' })
+      expect(readPersistedSession(checkout, sessionId)).toBeNull()
+
+      registerWindow({ id: windowId, isDestroyed: () => false, webContents: { send: vi.fn() } } as never, project)
+      expect(mgr.adoptHeadlessForWindow(windowId, checkout)).toEqual([])
+      expect(mgr.adoptHeadlessForWindow(windowId, project)).toContainEqual(
+        expect.objectContaining({ id: sessionId, label, cwd: checkout, model: 'chosen-model' }),
+      )
+    } finally {
+      unregisterWindow(windowId)
+      for (const dir of [project, checkout]) {
+        purgeProjectSessions(dir)
+        purgeRemoteReplayProject(dir)
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  })
+
   it('durably backfills a child that was already running when the phone attached', () => {
     const projectPath = mkdtempSync(join(tmpdir(), 'koda-late-attach-'))
     const mgr = new EngineSessionManager() as unknown as {
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       remoteEventLog: Map<string, Array<{ type: string; toolUseId?: string }>>
       projectStore: (cwd: string) => { sessions: unknown[] }
       trackSubagentLifecycle: (event: {
@@ -3171,7 +3441,7 @@ describe('remote replay identity after an archive restore', () => {
       attachRemote: (sessionId: string) => void
     }
     try {
-      mgr.projectDirs.set('live', projectPath)
+      mgr.sessionRoots.remember('live', projectPath)
       mgr.projectStore = vi.fn(() => ({ sessions: [] }))
       mgr.trackSubagentLifecycle({
         type: 'SubagentStarted',
@@ -3200,7 +3470,7 @@ describe('remote replay identity after an archive restore', () => {
   it('persists a local child result and folds it into the transcript after an app restart', () => {
     const projectPath = mkdtempSync(join(tmpdir(), 'koda-local-delegation-'))
     const mgr = new EngineSessionManager() as unknown as {
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       remoteEventLog: Map<string, unknown[]>
       bufferRemoteEvent: (event: Record<string, unknown>) => Record<string, unknown>
       loadSessionsForProject: (path: string) => {
@@ -3208,7 +3478,7 @@ describe('remote replay identity after an archive restore', () => {
       } | null
     }
     try {
-      mgr.projectDirs.set('local', projectPath)
+      mgr.sessionRoots.remember('local', projectPath)
       const started = mgr.bufferRemoteEvent({
         type: 'SubagentStarted',
         sessionId: 'local',
@@ -3349,7 +3619,7 @@ describe('the six forgetSession sites: pinned + fail-safe under a throwing dispo
   function mgrWithSpies() {
     const mgr = new EngineSessionManager() as unknown as {
       sessions: Map<string, unknown>
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       remoteAttached: Set<string>
       dreamSessions: Set<string>
       working: Set<string>
@@ -3415,7 +3685,7 @@ describe('the six forgetSession sites: pinned + fail-safe under a throwing dispo
 
   it('disposeAll forgets each session even when its dispose throws', async () => {
     const { mgr, forgetSpy } = mgrWithSpies()
-    mgr.projectDirs.set('s1', '/tmp/koda-test-project')
+    mgr.sessionRoots.remember('s1', '/tmp/koda-test-project')
     mgr.dispose = vi.fn().mockRejectedValue(new Error('boom'))
     await expect(mgr.disposeAll()).rejects.toThrow()
     expect(forgetSpy).toHaveBeenCalledWith('s1')
@@ -3440,7 +3710,7 @@ describe('the six forgetSession sites: pinned + fail-safe under a throwing dispo
   it('archiveRemote (ending a live session) forgets it even when dispose throws', async () => {
     const { mgr, forgetSpy } = mgrWithSpies()
     mgr.sessions.set('s1', {})
-    mgr.projectDirs.set('s1', '/tmp/koda-test-project')
+    mgr.sessionRoots.remember('s1', '/tmp/koda-test-project')
     mgr.projectStore = vi.fn().mockReturnValue({ version: 3, activeId: null, sessions: [] })
     mgr.dispose = vi.fn().mockRejectedValue(new Error('boom'))
     await expect(mgr.archiveRemote('s1', '/tmp/koda-test-project')).rejects.toThrow('boom')
@@ -3460,7 +3730,7 @@ describe('delegated children survive posture changes and targeted stops', () => 
     activeSubagents: Map<string, Map<string, { taskId?: string }>>
     workflowWatchers: Map<string, { sessionId: string; watcher: FakeWorkflowWatcher }>
     sessionModelEffort: Map<string, { model?: string; effort?: string }>
-    projectDirs: Map<string, string>
+    sessionRoots: SessionRootRegistry
     working: Set<string>
     broker: { ensureListening: () => Promise<void> }
     gate: {
@@ -3560,7 +3830,7 @@ describe('delegated children survive posture changes and targeted stops', () => 
 
   it('rejects a remote model respawn before changing intent or replacing the live process', async () => {
     const mgr = manager()
-    mgr.projectDirs.set('s1', '/tmp/koda-test-project')
+    mgr.sessionRoots.remember('s1', '/tmp/koda-test-project')
     mgr.sessionModelEffort.set('s1', { model: 'before', effort: 'low' })
     mgr.working.add('s1')
     mgr.start = vi.fn()
@@ -3854,7 +4124,7 @@ describe('resume miss recovers instead of ending the session', () => {
   }
   type MissManager = {
     sessions: Map<string, unknown>
-    projectDirs: Map<string, string>
+    sessionRoots: SessionRootRegistry
     resumeCursors: Map<string, { engine: string; resumable: boolean; data: Record<string, unknown> }>
     pendingTurns: Map<string, MissTurn>
     working: Set<string>
@@ -3865,7 +4135,7 @@ describe('resume miss recovers instead of ending the session', () => {
   }
   const seed = (): MissManager => {
     const mgr = new EngineSessionManager() as unknown as MissManager
-    mgr.projectDirs.set('sess', '/tmp/koda-resume-miss')
+    mgr.sessionRoots.remember('sess', '/tmp/koda-resume-miss')
     mgr.resumeCursors.set('sess', { engine: 'claude', resumable: true, data: { sessionId: 'sess', turns: 4 } })
     mgr.start = vi.fn().mockResolvedValue({ sessionId: 'sess', cwd: '/tmp/koda-resume-miss' })
     mgr.sendTurn = vi.fn().mockResolvedValue(undefined)
@@ -3970,7 +4240,7 @@ describe('resume miss recovers instead of ending the session', () => {
 describe('restore notice', () => {
   type RestoreManager = {
     sessions: Map<string, { sendTurn: ReturnType<typeof vi.fn> }>
-    projectDirs: Map<string, string>
+    sessionRoots: SessionRootRegistry
     safeCheckpointResult: ReturnType<typeof vi.fn>
     restoreProjectCheckpoint: (projectDir: string, checkpointId: string) => Promise<{ id: string }>
     restoreCheckpoint: (sessionId: string, checkpointId: string) => Promise<{ id: string }>
@@ -4003,9 +4273,9 @@ describe('restore notice', () => {
       const affected = vi.fn((..._args: unknown[]) => true)
       const unaffected = vi.fn((..._args: unknown[]) => true)
       mgr.sessions.set('in-project', { sendTurn: affected })
-      mgr.projectDirs.set('in-project', cwd)
+      mgr.sessionRoots.remember('in-project', cwd)
       mgr.sessions.set('other-project', { sendTurn: unaffected })
-      mgr.projectDirs.set('other-project', elsewhere)
+      mgr.sessionRoots.remember('other-project', elsewhere)
 
       await mgr.restoreProjectCheckpoint(cwd, targetId)
       await mgr.sendTurn('in-project', 'carry on with the header')
@@ -4038,9 +4308,9 @@ describe('restore notice', () => {
       const driver = vi.fn((..._args: unknown[]) => true)
       const sibling = vi.fn((..._args: unknown[]) => true)
       mgr.sessions.set('driver', { sendTurn: driver })
-      mgr.projectDirs.set('driver', cwd)
+      mgr.sessionRoots.remember('driver', cwd)
       mgr.sessions.set('sibling', { sendTurn: sibling })
-      mgr.projectDirs.set('sibling', cwd)
+      mgr.sessionRoots.remember('sibling', cwd)
 
       await mgr.restoreCheckpoint('driver', targetId)
 
@@ -4061,7 +4331,7 @@ describe('restore notice', () => {
       // First send is refused (dead child, unwritable stdin); the retry is accepted.
       const flaky = vi.fn((..._args: unknown[]) => true).mockReturnValueOnce(false)
       mgr.sessions.set('in-project', { sendTurn: flaky })
-      mgr.projectDirs.set('in-project', cwd)
+      mgr.sessionRoots.remember('in-project', cwd)
 
       await mgr.restoreProjectCheckpoint(cwd, targetId)
       await expect(mgr.sendTurn('in-project', 'carry on with the header')).rejects.toThrow(
@@ -4088,7 +4358,7 @@ describe('restore notice', () => {
       const mgr = restoreManager()
       const send = vi.fn((..._args: unknown[]) => true)
       mgr.sessions.set('in-project', { sendTurn: send })
-      mgr.projectDirs.set('in-project', cwd)
+      mgr.sessionRoots.remember('in-project', cwd)
 
       await mgr.restoreProjectCheckpoint(cwd, targetId)
       await mgr.sendTurn('in-project', 'carry on')
@@ -4120,7 +4390,7 @@ describe('restore notice', () => {
       const mgr = restoreManager()
       const send = vi.fn((..._args: unknown[]) => true)
       mgr.sessions.set('in-project', { sendTurn: send })
-      mgr.projectDirs.set('in-project', cwd)
+      mgr.sessionRoots.remember('in-project', cwd)
 
       await mgr.restoreProjectCheckpoint(cwd, targetId)
       await mgr.sendTurn('in-project', 'carry on')
@@ -4147,7 +4417,7 @@ describe('changing posture mid-thread', () => {
   type PostureManager = {
     sessions: Map<string, { setApprovalMode?: (mode: string) => void }>
     sessionEngines: Map<string, string>
-    projectDirs: Map<string, string>
+    sessionRoots: SessionRootRegistry
     resumeCursors: Map<string, { engine: string; resumable: boolean; data: unknown }>
     sessionModelEffort: Map<string, { model?: string; effort?: string }>
     gate: { getSessionMode: (id: string) => string }
@@ -4162,7 +4432,7 @@ describe('changing posture mid-thread', () => {
     const start = vi.fn().mockResolvedValue({ sessionId: 's1', cwd: '/tmp/koda-test-project' })
     mgr.sessions.set('s1', { ...(engineId === 'codex' ? { setApprovalMode } : {}) })
     mgr.sessionEngines.set('s1', engineId)
-    mgr.projectDirs.set('s1', '/tmp/koda-test-project')
+    mgr.sessionRoots.remember('s1', '/tmp/koda-test-project')
     mgr.resumeCursors.set('s1', { engine: engineId, resumable: true, data: {} })
     mgr.start = start
     mgr.forward = vi.fn()
@@ -4266,12 +4536,12 @@ describe('an ask runs on the engine of the chat it was launched from', () => {
   it('rejects a hot snapshot when a whole engine event can land during its write', () => {
     const cwd = '/tmp/koda-ask-snapshot'
     const mgr = new EngineSessionManager() as unknown as {
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       working: Set<string>
       engineEventAt: Map<string, number>
       hotSessionSnapshotComplete: (projectPath: string, savedAt: number | undefined) => boolean
     }
-    mgr.projectDirs.set('chat', cwd)
+    mgr.sessionRoots.remember('chat', cwd)
 
     expect(mgr.hotSessionSnapshotComplete(cwd, undefined)).toBe(false)
     mgr.engineEventAt.set('chat', 99)
@@ -4291,7 +4561,7 @@ describe('an ask runs on the engine of the chat it was launched from', () => {
   it('rejects a hot snapshot while a subagent can write and until its terminal event is captured', () => {
     const cwd = '/tmp/koda-ask-snapshot-subagent'
     const mgr = new EngineSessionManager() as unknown as {
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       activeSubagents: Map<string, Map<string, unknown>>
       engineEventAt: Map<string, number>
       forward: (event: unknown) => unknown
@@ -4309,12 +4579,12 @@ describe('an ask runs on the engine of the chat it was launched from', () => {
         subagentType: 'koda:reviewer',
         description: 'Review the change',
       })
-      mgr.projectDirs.set('chat', cwd)
+      mgr.sessionRoots.remember('chat', cwd)
 
       // Even a snapshot started after the Start event is uncertifiable while the child can write.
       expect(mgr.hotSessionSnapshotComplete(cwd, 102)).toBe(false)
 
-      mgr.projectDirs.delete('chat')
+      mgr.sessionRoots.delete('chat')
       now.mockReturnValue(103)
       mgr.forward({
         type: 'SubagentCompleted',
@@ -4322,7 +4592,7 @@ describe('an ask runs on the engine of the chat it was launched from', () => {
         toolUseId: 'reviewer',
         outcome: 'completed',
       })
-      mgr.projectDirs.set('chat', cwd)
+      mgr.sessionRoots.remember('chat', cwd)
 
       expect(mgr.activeSubagents.has('chat')).toBe(false)
       expect(mgr.engineEventAt.get('chat')).toBe(103)
@@ -4337,7 +4607,7 @@ describe('an ask runs on the engine of the chat it was launched from', () => {
   it('rejects a hot snapshot while a quiet workflow observer can still catch a late writer', () => {
     const cwd = '/tmp/koda-ask-snapshot-workflow'
     const mgr = new EngineSessionManager() as unknown as {
-      projectDirs: Map<string, string>
+      sessionRoots: SessionRootRegistry
       workflowWatchers: Map<
         string,
         { sessionId: string; watcher: { isLive: () => boolean; activeAgentIds: () => string[] } }
@@ -4359,7 +4629,7 @@ describe('an ask runs on the engine of the chat it was launched from', () => {
         runId: 'review',
         agentCount: 2,
       })
-      mgr.projectDirs.set('chat', cwd)
+      mgr.sessionRoots.remember('chat', cwd)
 
       // The current snapshot includes completion, but the lingering observer could still append a
       // late wave, so it cannot certify the corpus yet.
@@ -4446,7 +4716,7 @@ describe('queued-send delivery', () => {
   type SessionStub = { sendTurn: ReturnType<typeof vi.fn>; interrupt?: ReturnType<typeof vi.fn> }
   type QueueManager = {
     sessions: Map<string, SessionStub>
-    projectDirs: Map<string, string>
+    sessionRoots: SessionRootRegistry
     working: Set<string>
     turnAdmissions: Map<string, unknown>
     processReplacements: Map<string, unknown>
@@ -4468,9 +4738,9 @@ describe('queued-send delivery', () => {
   // setTimeout(0) drains the queueMicrotask-deferred delivery AND the mocked sendTurn's .then chain.
   const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0))
 
-  function queueManager(): { mgr: QueueManager; send: ReturnType<typeof vi.fn> } {
+  function queueManager(cwd = '/tmp/koda-queued-send'): { mgr: QueueManager; send: ReturnType<typeof vi.fn> } {
     const mgr = new EngineSessionManager() as unknown as QueueManager
-    mgr.projectDirs.set('chat', '/tmp/koda-queued-send')
+    mgr.sessionRoots.remember('chat', cwd)
     const send = vi.fn()
     mgr.send = send
     return { mgr, send }
@@ -4481,13 +4751,11 @@ describe('queued-send delivery', () => {
 
   it('publishes exactly one RemoteUserTurn (raw display text) for a remote-attached delivery', async () => {
     const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'koda-queued-remote-')))
-    const { mgr } = queueManager()
+    const { mgr } = queueManager(cwd)
     const m = mgr as unknown as {
       remoteAttached: Set<string>
       remoteEventLog: Map<string, { type: string; text?: string }[]>
-      projectDirs: Map<string, string>
     }
-    m.projectDirs.set('chat', cwd) // a real dir so the durable replay append is exercised
     m.remoteAttached.add('chat')
     mgr.sendTurn = vi.fn().mockResolvedValue({ status: 'accepted' })
     try {
@@ -4755,5 +5023,58 @@ describe('phone status evidence', () => {
       taskId: 'child-thread', outcome: 'completed',
     })!
     expect(completed.workingRevision).toBeGreaterThan(child.workingRevision!)
+  })
+})
+
+describe('remoteChanges', () => {
+  type ChangesMgr = {
+    sessionRoots: SessionRootRegistry
+    remoteSessionList: () => unknown[]
+    refreshCompletionStatesForProject: (p: string) => Promise<unknown>
+    remoteChanges: (id: string) => Promise<{ repo: boolean; files: unknown[]; truncated: boolean }>
+  }
+  function setup(cwd: string, refresh: () => Promise<unknown>) {
+    const mgr = new EngineSessionManager() as unknown as ChangesMgr
+    mgr.sessionRoots.remember('chg', cwd)
+    mgr.remoteSessionList = () => [{ id: 'chg' }]
+    const spy = vi.fn(refresh)
+    mgr.refreshCompletionStatesForProject = spy
+    return { mgr, spy }
+  }
+
+  it('answers without waiting on the completion refresh, and still starts it', async () => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'koda-changes-')))
+    try {
+      const { mgr, spy } = setup(cwd, () => new Promise(() => {})) // never settles
+      await expect(mgr.remoteChanges('chg')).resolves.toMatchObject({ repo: false, files: [] })
+      expect(spy).toHaveBeenCalledWith(cwd)
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('swallows a failed refresh instead of leaking an unhandled rejection', async () => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'koda-changes-')))
+    try {
+      const { mgr } = setup(cwd, () => Promise.reject(new Error('boom')))
+      await expect(mgr.remoteChanges('chg')).resolves.toMatchObject({ repo: false })
+      await new Promise((r) => setTimeout(r, 0)) // an unhandled rejection would fail the run here
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('lists changes in a repo', async () => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'koda-changes-')))
+    try {
+      execFileSync('git', ['init', '-q'], { cwd })
+      writeFileSync(join(cwd, 'a.txt'), 'x')
+      const { mgr } = setup(cwd, async () => [])
+      const res = await mgr.remoteChanges('chg')
+      expect(res.repo).toBe(true)
+      expect(res.files).toEqual([{ path: 'a.txt', status: expect.any(String) }])
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
   })
 })

@@ -127,7 +127,8 @@ export function PixelGlyph({
   // Snap cells + gaps to whole DEVICE pixels. At these sizes a cell is ~1.9px; a fractional cell
   // straddles physical pixels and the browser averages it down, so some cells render solid and
   // others faded ("half filled-in"). Snapping trades a couple px of box size for uniform fill.
-  const dpr = window.devicePixelRatio || 1
+  // Server-rendered tests have no window; 1 is the unsnapped size, which is all they need.
+  const dpr = (typeof window === 'undefined' ? 1 : window.devicePixelRatio) || 1
   const gap = Math.max(1, Math.round(Math.max(0.5, size * 0.045) * dpr)) / dpr
   const cell = Math.max(1, Math.round(((size - gap * (N - 1)) / N) * dpr)) / dpr
   const box = cell * N + gap * (N - 1)

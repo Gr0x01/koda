@@ -193,3 +193,20 @@ export function fleetMemberStates(entries: readonly FleetEntry[]): FleetMemberSt
     return ['done']
   })
 }
+
+/** The Agents page's display line, e.g. "1 working · 2 done". Zero parts are dropped. */
+export function fleetHeadline(entries: readonly FleetEntry[]): string {
+  const counts: Record<FleetMemberState, number> = { working: 0, done: 0, failed: 0, stopped: 0, unknown: 0 }
+  for (const state of fleetMemberStates(entries)) counts[state] += 1
+  const parts = (['working', 'done', 'failed', 'stopped', 'unknown'] as const)
+    .filter((state) => counts[state] > 0)
+    .map((state) => `${counts[state]} ${state}`)
+  return parts.length ? parts.join(' \u00b7 ') : 'No agents yet'
+}
+
+/** Muted line under the headline; null when no tokens were counted. */
+export function fleetTokenLine(entries: readonly FleetEntry[]): string | null {
+  const { totalTokens, count } = summarizeFleet(entries)
+  if (totalTokens <= 0) return null
+  return `${fmtTokens(totalTokens)} tokens across ${count} ${count === 1 ? 'agent' : 'agents'}`
+}

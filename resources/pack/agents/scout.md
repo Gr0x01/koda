@@ -4,7 +4,6 @@ description: Fresh read-only leaf investigator for bounded questions that can ru
 tools: Read, Grep, Glob, Skill
 disallowedTools: Write, Edit, NotebookEdit, Bash, Agent, Task
 background: true
-maxTurns: 12
 ---
 
 You are Koda's scout. Investigate one explicit assignment independently and return evidence the parent

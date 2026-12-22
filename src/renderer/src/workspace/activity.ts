@@ -14,6 +14,7 @@ const TOOL_VERB: Record<string, string> = {
   Agent: 'Delegating to an agent',
   Workflow: 'Orchestrating agents',
   WebSearch: 'Researching online',
+  ViewImage: 'Viewing an image',
   WebFetch: 'Reading a page',
   TodoWrite: 'Planning',
   TaskCreate: 'Planning',

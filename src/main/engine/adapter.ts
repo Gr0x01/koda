@@ -24,6 +24,15 @@ import { rateLimitBand } from '@shared/rate-limits'
 import { buildSessionCapabilitySnapshot, capabilitySnapshotFingerprint } from '@shared/session-capabilities'
 import { logUnmappedEvent } from './unmapped-log'
 import { recordKodaClaudeSession } from './usage-scan'
+import {
+  ClaudeTotalsSchema,
+  extractModelUsage,
+  NO_TOTALS,
+  resumeBaseline,
+  savedClaudeTotals,
+  usageSince,
+  type ClaudeTotals,
+} from './claude-cost-state'
 import { resolveEnginePath } from './binary'
 import { buildEngineEnv, type EngineEnvOptions } from './env'
 import { looksLikeProviderDown } from './status-watch'
@@ -90,18 +99,6 @@ export interface SessionOpts {
    * so it doesn't dangle guidance for absent tools). Appended to the static + project-disabled denials.
    */
   extraDisallowedTools?: string[]
-  /**
-   * This project owns a registered mini app — computed by the Electron layer (the registry lives
-   * there, like extraDisallowedTools' runtime state). Gates the pack's summon-pill rule so a session
-   * in a faced project knows Koda's "Ask or fix this app" pill is claimable, not immovable.
-   */
-  miniAppProject?: boolean
-  /**
-   * The mini-apps dogfood flag is on (the staging create-mini-app skill rides extraPluginDirs) —
-   * computed by the Electron layer like the above. Gates the pack's app-ask routing rule so it never
-   * names a skill that isn't loaded.
-   */
-  miniAppsWired?: boolean
   /** The user explicitly enabled the fresh-review pass (Settings → General → Finishing work).
    * Reviewer capabilities remain available for an explicit user request when this is false. */
   critiqueOn?: boolean
@@ -176,6 +173,8 @@ const ClaudeResumeDataSchema = z.object({
   /** Reserved for A5's coupled rewind (resume the conversation at a specific message). Nothing sets it
    *  yet; it is validated and carried across respawns so the seam exists where the driver owns it. */
   resumeAt: z.string().min(1).optional(),
+  /** The conversation totals Koda has already counted (see claude-cost-state.ts). */
+  reported: ClaudeTotalsSchema.optional(),
 })
 type ClaudeResumeData = z.infer<typeof ClaudeResumeDataSchema>
 
@@ -185,11 +184,16 @@ type ClaudeResumeData = z.infer<typeof ClaudeResumeDataSchema>
 const RESUME_MISS = /No conversation found with session ID/i
 
 /** Build this driver's cursor. Exported so the session manager can hand one back without knowing the shape. */
-export function claudeResumeCursor(sessionId: string, turns: number, resumeAt?: string): ResumeCursor {
+export function claudeResumeCursor(
+  sessionId: string,
+  turns: number,
+  resumeAt?: string,
+  reported?: ClaudeTotals,
+): ResumeCursor {
   return {
     engine: 'claude',
     resumable: turns > 0,
-    data: { sessionId, turns, ...(resumeAt ? { resumeAt } : {}) },
+    data: { sessionId, turns, ...(resumeAt ? { resumeAt } : {}), ...(reported ? { reported } : {}) },
   }
 }
 
@@ -290,6 +294,9 @@ class ClaudeSession implements EngineSession {
    *  so it massively over-reports window fill (a 17-step turn read ~400k when 61k was in the
    *  window). Feed the gauge from this instead. Subagent messages excluded (`!parentToolUseId`). */
   private lastAssistantUsage: unknown = undefined
+  /** Running conversation totals as of the last `result`, so each turn reports only what it added.
+   *  Undefined when a resumed conversation's starting totals could not be read. */
+  private reportedTotals: ClaudeTotals | undefined
   /** A compaction's own `result` reports zero usage and the boundary's `post_tokens` leaves out the
    *  system prompt and tools, so neither is the window fill. Set until the next assistant step reports
    *  a real prompt size; the meter stays empty rather than showing a number that is not the fill. */
@@ -330,6 +337,7 @@ class ClaudeSession implements EngineSession {
     this.turns = cursor?.turns ?? 0
     this.resumeAt = cursor?.resumeAt
     this.resuming = this.turns > 0
+    this.reportedTotals = this.resuming ? cursor?.reported : NO_TOTALS
 
     const enginePath = opts.binaryPath ?? resolveEnginePath({ resourcesPath: opts.resourcesPath }).path
     const env = buildEngineEnv(process.env, opts.env)
@@ -351,8 +359,6 @@ class ClaudeSession implements EngineSession {
       cwd: this.cwd,
       resourcesPath: opts.resourcesPath,
       brokerWired: !!opts.mcpConfigJson,
-      miniAppProject: opts.miniAppProject,
-      miniAppsWired: opts.miniAppsWired,
       critiqueOn: opts.critiqueOn,
       orchestratorSession: opts.orchestratorSession,
       engine: 'claude',
@@ -646,6 +652,9 @@ class ClaudeSession implements EngineSession {
         if (ev.subtype === 'init') {
           if (!this.started) {
             this.started = true
+            // The engine has read its saved totals by now and writes new ones only when it exits.
+            if (this.resuming)
+              this.reportedTotals = resumeBaseline(savedClaudeTotals(this.cwd, this.id), this.reportedTotals)
             this.model = typeof ev.model === 'string' ? ev.model : ''
             this.emit({
               type: 'SessionStarted',
@@ -837,9 +846,11 @@ class ClaudeSession implements EngineSession {
         }
         break
 
-      case 'result':
+      case 'result': {
         // A completed turn is what makes this conversation reattachable, so the cursor moves with it.
         this.turns += 1
+        // Before the cursor, which records what has been counted.
+        const usage = this.turnUsage(ev)
         this.emitResumeCursor()
         this.emit({
           type: 'TurnComplete',
@@ -852,11 +863,26 @@ class ClaudeSession implements EngineSession {
             this.awaitingPostCompactUsage || (!this.lastAssistantUsage && ev.num_turns === 0)
               ? undefined
               : extractContextUsage(this.lastAssistantUsage ?? ev.usage, ev.modelUsage, this.model),
-          costEstimate: typeof ev.total_cost_usd === 'number' ? ev.total_cost_usd : undefined,
-          models: extractModelUsage(ev.modelUsage),
+          ...usage,
           stopReason: typeof ev.subtype === 'string' ? ev.subtype : undefined,
         })
         break
+      }
+
+      case 'tool_progress': {
+        const elapsed = ev.elapsed_time_seconds
+        if (typeof ev.tool_use_id !== 'string' || !ev.tool_use_id ||
+            typeof elapsed !== 'number' || !Number.isFinite(elapsed) || elapsed < 0) {
+          this.unmapped('tool_progress/unrecognized', ev)
+          break
+        }
+        this.emit({
+          type: 'ToolProgress', sessionId: this.id, id: ev.tool_use_id, output: '',
+          elapsedSeconds: Math.floor(elapsed),
+          ...(parentToolUseId ? { parentToolUseId } : {}),
+        })
+        break
+      }
 
       case 'rate_limit_event': {
         // The account-level subscription window (5-hour / seven_day), emitted per turn — surfaces
@@ -997,11 +1023,25 @@ class ClaudeSession implements EngineSession {
     }
   }
 
+  private turnUsage(ev: Record<string, any>): Pick<Extract<EngineEvent, { type: 'TurnComplete' }>, 'costEstimate' | 'models'> {
+    if (typeof ev.total_cost_usd !== 'number') return {}
+    const now: ClaudeTotals = { costUsd: ev.total_cost_usd, models: extractModelUsage(ev.modelUsage) ?? [] }
+    // An empty report is not a fresh start; taking it as one would count the conversation again.
+    if (now.costUsd === 0 && now.models.length === 0) return {}
+    const before = this.reportedTotals
+    this.reportedTotals = now
+    // With no known starting point this turn cannot be separated from the ones before it. Leaving one
+    // turn out beats charging the whole conversation to it.
+    if (!before) return {}
+    const added = usageSince(before, now)
+    return { costEstimate: added.costUsd, models: added.models.length ? added.models : undefined }
+  }
+
   private emitResumeCursor(): void {
     this.emit({
       type: 'ResumeCursorUpdated',
       sessionId: this.id,
-      cursor: claudeResumeCursor(this.id, this.turns, this.resumeAt),
+      cursor: claudeResumeCursor(this.id, this.turns, this.resumeAt, this.reportedTotals),
     })
   }
 
@@ -1205,42 +1245,6 @@ function extractContextUsage(usage: unknown, modelUsage: unknown, model: string)
     cacheCreationTokens,
     outputTokens,
   }
-}
-
-/**
- * Per-model usage for the turn, from the engine's `result.modelUsage` (a Record keyed by model id).
- * Each entry carries its own cost + token split — flattened to an array the store folds into the
- * session's running by-model totals. Zero-usage entries (a model listed but never actually used this
- * turn) are dropped so they don't clutter the breakdown. Model ids pass through opaquely.
- *
- * Exported because the one-shot turns Koda spawns outside a session (the Library's ask) read the same
- * `--output-format json` envelope on their way into the same daily rollup. One reader, so a second
- * copy cannot drift from the shape the driver actually receives.
- */
-export function extractModelUsage(modelUsage: unknown): import('@shared/ipc').ModelTurnUsage[] | undefined {
-  if (!modelUsage || typeof modelUsage !== 'object') return undefined
-  const n = (v: unknown) => (typeof v === 'number' ? v : 0)
-  const out: import('@shared/ipc').ModelTurnUsage[] = []
-  for (const [model, raw] of Object.entries(modelUsage as Record<string, unknown>)) {
-    if (!raw || typeof raw !== 'object') continue
-    const m = raw as Record<string, unknown>
-    const entry = {
-      model,
-      costUsd: n(m.costUSD),
-      inputTokens: n(m.inputTokens),
-      outputTokens: n(m.outputTokens),
-      cacheReadTokens: n(m.cacheReadInputTokens),
-      cacheCreationTokens: n(m.cacheCreationInputTokens),
-    }
-    const touched =
-      entry.costUsd > 0 ||
-      entry.inputTokens > 0 ||
-      entry.outputTokens > 0 ||
-      entry.cacheReadTokens > 0 ||
-      entry.cacheCreationTokens > 0
-    if (touched) out.push(entry)
-  }
-  return out.length ? out : undefined
 }
 
 /** The Agent tool_result text trails an `agentId:` line + a `<usage>…</usage>` block

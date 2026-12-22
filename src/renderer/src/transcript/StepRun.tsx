@@ -135,6 +135,7 @@ const StepRow = memo(function StepRow({ item }: { item: Entry }) {
       <ToolCard
         name={item.name}
         input={item.input}
+        elapsedSeconds={item.elapsedSeconds}
         liveOutput={item.liveOutput}
         result={item.result}
         isError={item.isError}

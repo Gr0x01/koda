@@ -26,6 +26,7 @@ export function summarize(input: unknown): string {
   const first =
     str(obj, 'file_path') ?? str(obj, 'command') ?? str(obj, 'pattern') ?? str(obj, 'query') ?? str(obj, 'path')
   if (first) return first
+  if (Object.keys(obj).length === 0) return ''
   const json = JSON.stringify(input ?? {})
   return json.length > 80 ? json.slice(0, 80) + '…' : json
 }

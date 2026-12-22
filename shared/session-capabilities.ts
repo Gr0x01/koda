@@ -26,7 +26,7 @@ export interface CapabilityObservation {
 
 const KODA_SERVER = 'koda_broker'
 const PLAYWRIGHT_SERVER = 'playwright'
-const KODA_PLAYBOOK_PREFIXES = ['koda:', 'koda-staging:', 'koda-skills:']
+const KODA_PLAYBOOK_PREFIXES = ['koda:', 'koda-skills:']
 
 function unique(values: string[] = []): string[] {
   return [...new Set(values.filter(Boolean))].sort((a, b) => a.localeCompare(b))

@@ -149,14 +149,14 @@ describe('priceScanBuckets', () => {
   })
 
   it('prices a long-prompt bucket at the second tier, from the table and from the named rate', async () => {
-    const cells = [bucket('claude-haiku-5-5'), bucket('claude-haiku-5-5', { longPrompt: true })]
+    const cells = [bucket('claude-haiku-5-5'), bucket('claude-haiku-5-5', { promptTier: 100_000 })]
     for (const fetchImpl of [okFetch(), failFetch]) {
       rmSync(cacheFile, { force: true })
       const [short, long] = priceScanBuckets(cells, await loadRateTable(fetchImpl))
       // 1000×1e-7 + 10000×1e-8 + 2000×1.25e-7 + 500×5e-7 = 0.0007
       expect(short.costUsd).toBeCloseTo(0.0007, 10)
       expect(long.costUsd).toBeCloseTo(0.0035, 10)
-      expect(long).not.toHaveProperty('longPrompt')
+      expect(long).not.toHaveProperty('promptTier')
     }
     // A table row missing the tier must not flatten it: the named rate takes over for that model.
     const flattened = { 'claude-haiku-5-5': { input_cost_per_token: 1e-7, output_cost_per_token: 5e-7 } }
@@ -167,8 +167,42 @@ describe('priceScanBuckets', () => {
     rmSync(cacheFile, { force: true })
     // A model with no second tier prices a long prompt like any other.
     const table = await loadRateTable(okFetch())
-    const [flat] = priceScanBuckets([bucket('claude-opus-5', { longPrompt: true })], table)
+    const [flat] = priceScanBuckets([bucket('claude-opus-5', { promptTier: 100_000 })], table)
     expect(flat.costUsd).toBeCloseTo(0.035, 10)
+  })
+
+  it('prices 1-hour cache writes at their own rate, from the table and from the named rate', async () => {
+    const cell = bucket('claude-opus-5', { cacheCreation1h: 1500 })
+    const doc = {
+      'claude-opus-5': { ...LITELLM_DOC['anthropic/claude-opus-5'], cache_creation_input_token_cost_above_1hr: 0.00001 },
+    }
+    for (const fetchImpl of [okFetch(doc), okFetch(), failFetch]) {
+      rmSync(cacheFile, { force: true })
+      const [b] = priceScanBuckets([cell], await loadRateTable(fetchImpl))
+      // 0.035 with every write at 5 minutes, plus 1500 of them at 1e-5 instead of 6.25e-6.
+      expect(b.costUsd).toBeCloseTo(0.040625, 10)
+      expect(b.cacheSavingsUsd).toBeCloseTo(0.036875, 10)
+      expect(b).not.toHaveProperty('cacheCreation1h')
+    }
+  })
+
+  it('moves a Codex request to the long rates only past 272K', async () => {
+    const doc = {
+      'gpt-6.2-sol': {
+        input_cost_per_token: 2e-6, output_cost_per_token: 1e-5, cache_read_input_token_cost: 1e-7,
+        input_cost_per_token_above_272k_tokens: 4e-6, output_cost_per_token_above_272k_tokens: 1.5e-5,
+        cache_read_input_token_cost_above_272k_tokens: 2e-7,
+      },
+    }
+    const tiers = ([0, 100_000, 272_000] as const).map((promptTier) => bucket('gpt-6.2-sol', { promptTier, cacheCreation: 0 }))
+    for (const fetchImpl of [okFetch(doc), failFetch]) {
+      rmSync(cacheFile, { force: true })
+      const costs = priceScanBuckets(tiers, await loadRateTable(fetchImpl)).map((b) => b.costUsd)
+      // 1000×2e-6 + 10000×1e-7 + 500×1e-5 = 0.008, then 1000×4e-6 + 10000×2e-7 + 500×1.5e-5 = 0.0135
+      expect(costs[0]).toBeCloseTo(0.008, 10)
+      expect(costs[1]).toBeCloseTo(0.008, 10)
+      expect(costs[2]).toBeCloseTo(0.0135, 10)
+    }
   })
 
   it('never invents a dollar: unknown models carry null cost, not zero', async () => {

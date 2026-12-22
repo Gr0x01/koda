@@ -24,6 +24,7 @@ import { TURN_REJECTED_STOP_REASON } from '@shared/ipc'
 import type {
   ApprovalMode,
   EngineEvent,
+  ModelTurnUsage,
   RawEngineEvent,
   ResumeCursor,
   SessionCapabilitySnapshot,
@@ -97,6 +98,8 @@ export interface CodexSessionOpts {
   playwrightServer?: McpStdioServer
   /** Fired once when the child exits (any cause) so the manager can drop its handle + tear down. */
   onClose?: (sessionId: string) => void
+  /** Measured request usage from this process when its native account is API-key authenticated. */
+  onApiUsage?: (usage: Omit<ModelTurnUsage, 'costUsd'>) => void
   /** The posture this turn's steering block actually declared, reported as the turn goes out. The owner
    *  pins the gate's fence to it so a posture change made WHILE the turn runs cannot relax or tighten
    *  the rules the model was steered under — the new mode reaches it on the next turn, which is exactly
@@ -298,6 +301,8 @@ class CodexSession implements EngineSession {
    *  thread id before the user has said anything, so this is what makes the cursor's `resumable` honest. */
   private turns = 0
   private currentTurnId: string | null = null
+  /** Late packets from a finished turn must not make the shared session look busy again. */
+  private readonly completedTurnIds = new Set<string>()
   private ready = false
   private disposed = false
   /** Transport truth is separate from an intentional dispose. Startup probes are fail-soft, but a
@@ -315,6 +320,8 @@ class CodexSession implements EngineSession {
   private reasoningChars = 0
   /** Latest thread token-usage snapshot — turned into ContextUsage on turn completion (the meter). */
   private lastTokenUsage: CodexThreadTokenUsage | null = null
+  private apiKeyAccount = false
+  private readonly tokenTotals = new Map<string, CodexTokenBreakdown>()
   /** Newer servers can emit both the contextCompaction item and the deprecated thread notification. */
   private compactionNotifiedThisTurn = false
   /** The first replacement usage snapshot after compaction must repaint even if the turn already ended. */
@@ -466,7 +473,10 @@ class CodexSession implements EngineSession {
       this.threadId = res?.thread?.id ?? resume?.threadId ?? null
       if (!this.threadId) throw new Error(`${method} returned no thread id`)
       this.turns = resume?.turns ?? 0
-      const capabilitySnapshot = await this.attestCapabilities()
+      const [capabilitySnapshot] = await Promise.all([
+        this.attestCapabilities(),
+        this.readBillingAccount(),
+      ])
       this.assertTransportOpen()
       this.ready = true
       this.activeModel = res?.model ?? model ?? ''
@@ -621,7 +631,7 @@ class CodexSession implements EngineSession {
     }
     this.rpc('turn/start', { threadId: this.threadId, input }).then((res) => {
       const turnId = (res as { turn?: { id?: string } })?.turn?.id
-      if (turnId) this.currentTurnId = turnId
+      if (turnId && !this.completedTurnIds.has(turnId)) this.currentTurnId = turnId
     }, this.turnRejected)
     return true
   }
@@ -760,6 +770,21 @@ class CodexSession implements EngineSession {
   private translateNotification(method: string, params: unknown): void {
     const p = (params ?? {}) as Record<string, unknown>
     const eventThreadId = typeof p.threadId === 'string' ? p.threadId : ''
+    const eventTurnId = String((p.turn as { id?: string })?.id ?? p.turnId ?? '')
+    if (
+      eventTurnId && this.completedTurnIds.has(eventTurnId) &&
+      (
+        method === 'turn/started' || method === 'turn/completed' ||
+        method === 'item/agentMessage/delta' || method === 'item/reasoning/textDelta' ||
+        method === 'item/reasoning/summaryTextDelta' || method === 'item/started' ||
+        (method === 'item/completed' && (p.item as { type?: string })?.type === 'agentMessage')
+      )
+    ) return
+    // Usage from delegated threads can arrive before their cards. Keep it out of the lead's
+    // context meter, but book it under the same API account as soon as the engine reports it.
+    if (method === 'thread/tokenUsage/updated' && eventThreadId && eventTurnId) {
+      this.recordApiUsage(eventThreadId, eventTurnId, p.tokenUsage as CodexThreadTokenUsage | undefined)
+    }
     const childLaunchId = eventThreadId
       ? this.childLaunchIds.get(eventThreadId) ??
         (EARLY_CHILD_NOTIFICATION_METHODS.has(method)
@@ -858,6 +883,12 @@ class CodexSession implements EngineSession {
           break
         }
         if (eventThreadId && eventThreadId !== this.threadId) break
+        if (eventTurnId) {
+          this.completedTurnIds.add(eventTurnId)
+          if (this.completedTurnIds.size > 32)
+            this.completedTurnIds.delete(this.completedTurnIds.values().next().value!)
+        }
+        this.currentTurnId = null
         // A completed turn is what makes this thread worth reattaching to, so the cursor moves with it.
         this.turns += 1
         this.emitResumeCursor()
@@ -867,7 +898,6 @@ class CodexSession implements EngineSession {
           context: this.contextUsage(),
           stopReason: normalizeTurnStatus(status),
         })
-        this.currentTurnId = null
         // Turn boundary: the live posture is the truth again, and the next turn's block will say so.
         this.steeredTurnMode = null
         // Refresh the account windows now that the turn spent tokens — the sparse `updated` push often
@@ -887,6 +917,9 @@ class CodexSession implements EngineSession {
         })
         break
       }
+      case 'account/updated':
+        this.apiKeyAccount = p.authMode === 'apiKey'
+        break
       case 'account/rateLimits/updated':
         this.emitRateLimits(p.rateLimits as CodexRateLimitSnapshot)
         break
@@ -905,6 +938,25 @@ class CodexSession implements EngineSession {
     const type = String(item.type ?? '')
     const id = String(item.id ?? '')
     switch (type) {
+      case 'webSearch':
+      case 'imageView': {
+        if (!id) break
+        const owner = parentToolUseId ? { parentToolUseId } : {}
+        if (phase === 'started') {
+          const query = typeof item.query === 'string' ? item.query.trim() : ''
+          this.emit({
+            type: 'ToolRequested', sessionId: this.id, id, ...owner,
+            name: type === 'webSearch' ? 'WebSearch' : 'ViewImage',
+            input: type === 'imageView' ? { path: item.path } : query ? { query } : {},
+          })
+        } else {
+          this.emit({
+            type: 'ToolResult', sessionId: this.id, id, ...owner, isError: false,
+            output: type === 'webSearch' ? webSearchSummary(item) : '',
+          })
+        }
+        break
+      }
       case 'commandExecution':
         if (phase === 'started') {
           this.emit({
@@ -1240,6 +1292,40 @@ class CodexSession implements EngineSession {
   }
 
   // ── Usage mapping ─────────────────────────────────────────────────────────────
+  private async readBillingAccount(): Promise<void> {
+    if (!this.opts.onApiUsage) return
+    const { value } = await boundedCapabilityProbe(this.rpc('account/read', { refreshToken: false }))
+    this.apiKeyAccount = (value as { account?: { type?: string } } | undefined)?.account?.type === 'apiKey'
+  }
+
+  private recordApiUsage(threadId: string, turnId: string, usage: CodexThreadTokenUsage | undefined): void {
+    if (!usage?.total || !usage.last || !this.opts.onApiUsage) return
+    const { total, last } = usage
+    const previous = this.tokenTotals.get(threadId)
+    // Resume replays the previous turn's usage, often during startup. Keep that cumulative
+    // snapshot as the baseline. With no baseline, only the latest request is attributable.
+    const input = previous ? total.inputTokens - previous.inputTokens : last.inputTokens
+    const cached = previous ? total.cachedInputTokens - previous.cachedInputTokens : last.cachedInputTokens
+    const written = previous
+      ? (total.cacheWriteInputTokens ?? 0) - (previous.cacheWriteInputTokens ?? 0)
+      : last.cacheWriteInputTokens ?? 0
+    const output = previous ? total.outputTokens - previous.outputTokens : last.outputTokens
+    if (![input, cached, written, output].every((n) => Number.isSafeInteger(n) && n >= 0)
+      || cached + written > input) return
+    this.tokenTotals.set(threadId, total)
+
+    const lead = threadId === this.threadId
+    const liveUsage = this.ready && (!lead || turnId === this.currentTurnId || this.completedTurnIds.has(turnId))
+    if (!liveUsage || !this.apiKeyAccount || input + output === 0) return
+    this.opts.onApiUsage({
+      model: lead ? this.activeModel : '',
+      inputTokens: input - cached - written,
+      cacheReadTokens: cached,
+      cacheCreationTokens: written,
+      outputTokens: output,
+    })
+  }
+
   /** The latest thread token usage → ContextUsage for the meter. `last` = the most recent turn's
    *  request (what currently sits in the window); cached input is called out, creation isn't split. */
   private contextUsage(): import('@shared/ipc').ContextUsage | undefined {
@@ -1371,6 +1457,7 @@ interface CodexTokenBreakdown {
   totalTokens: number
   inputTokens: number
   cachedInputTokens: number
+  cacheWriteInputTokens?: number
   outputTokens: number
 }
 interface CodexThreadTokenUsage {
@@ -1396,6 +1483,23 @@ interface CodexRateLimitSnapshot {
 
 function normalizePlanStatus(status: string): string {
   return status === 'inProgress' ? 'in_progress' : status
+}
+
+function webSearchSummary(item: Record<string, unknown>): string {
+  // Codex often supplies the action only at completion. Keep the query or page without copying
+  // snippets or whole results into every transcript and replay.
+  const action = (item.action ?? {}) as Record<string, unknown>
+  const text = (value: unknown) => typeof value === 'string' ? value.trim() : ''
+  let detail = text(item.query)
+  if (action.type === 'openPage') detail = text(action.url) || detail
+  if (action.type === 'findInPage') detail = [text(action.pattern), text(action.url)].filter(Boolean).join(' · ') || detail
+  if (action.type === 'search') {
+    const queries = Array.isArray(action.queries) ? action.queries.map(text).filter(Boolean).join(', ') : ''
+    detail = text(action.query) || queries || detail
+  }
+  const count = Array.isArray(item.results) ? item.results.length : undefined
+  const total = count === undefined ? '' : `${count} result${count === 1 ? '' : 's'}`
+  return [detail.slice(0, 1200), total].filter(Boolean).join('\n')
 }
 
 export function codexPlanSteps(plan: Array<Record<string, unknown>>): Array<{ id: string; subject: string; status: string }> {

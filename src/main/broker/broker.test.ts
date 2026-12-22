@@ -9,6 +9,7 @@ import {
   type DecideFn,
   type KeepDocumentFn,
   type PresentFileFn,
+  type PreviewFileFn,
   type StarDocumentFn,
 } from './server'
 import type { ToolDecision } from '@shared/ipc'
@@ -33,6 +34,8 @@ function makeBroker(
     interactive?: CreateInteractiveFn
     /** The Stage receipt a successful create opens the new file through — a spy in the present tests. */
     present?: PresentFileFn
+    /** Preview's static-page door — an HTML file presented on a desktop session lands here. */
+    preview?: PreviewFileFn
   } = {},
   /** The gate seam. Default auto-allows; the abort test wires a real ApprovalGate here so `approve`
    *  blocks on a human and the request's cancellation can strand-then-clean a real pending slot. */
@@ -45,10 +48,9 @@ function makeBroker(
     noop, // restoreCheckpoint
     noop, // startPreview
     noop, // capturePreview
-    async () => ({ url: 'koda-preview://test' }), // previewFile
+    documents.preview ?? (async () => ({ url: 'koda-preview://test' })), // previewFile
     noop, // ensureTool
     noop, // openTerminal
-    { install: noop, start: noop, stop: noop, status: noop }, // miniApps
     keepDocument,
     documents.present ?? noop, // presentFile
     starDocument,
@@ -360,7 +362,7 @@ describe('star_document', () => {
 })
 
 /**
- * The routing decision — Markdown, HTML, mini app, or "Koda cannot do that yet" — is made before the
+ * The routing decision — Markdown, HTML, an ordinary project, or "Koda cannot do that yet" — is made before the
  * first word is written, and it is made by the model. So it belongs in the tool descriptions, which
  * reach both engines on every turn, rather than in a playbook that has to be routed to be read (the
  * same reasoning that put keep_document's polarity there). These pin the four branches of that
@@ -382,7 +384,7 @@ describe('create_document', () => {
       expect(description).toContain('Writing, revising, citing, or maintaining')
       expect(description).toContain('Comparing, inspecting, navigating, or interacting')
       // The two things that are NOT a document, named so the agent does not force them into one.
-      expect(description).toContain('mini app, NOT a document')
+      expect(description).toContain('ordinary project, NOT a document')
       expect(description).toContain('Koda cannot produce yet')
       // HTML's security contract is part of the routing, not a footnote: the sandbox blocks external
       // resources, so an artifact born with a linked font renders wrong in the only surface that opens it.
@@ -520,33 +522,77 @@ describe('create_document', () => {
     }
   })
 
-  it('opens the created document on the Stage through the present_file receipt', async () => {
-    const presented: Array<{ sessionId: string; args: unknown }> = []
+  it('opens a created page in Preview, and on the Stage when there is no Preview to open', async () => {
+    const createHtml = (async () => ({
+      created: true as const,
+      path: 'Documents/decisions/Route comparison.html',
+      title: 'Route comparison',
+      format: 'html' as const,
+      kind: 'decision' as const,
+    })) as CreateDocumentFn
+    for (const previewWorks of [true, false]) {
+      const previewed: Array<{ sessionId: string; relPath: string }> = []
+      const presented: Array<{ sessionId: string; args: unknown }> = []
+      const broker = makeBroker(noop, noop, {
+        create: createHtml,
+        preview: async (sessionId, relPath) => {
+          if (!previewWorks) throw new Error('no project window for this session')
+          previewed.push({ sessionId, relPath })
+          return { url: 'koda-preview://t/x.html' }
+        },
+        present: (async (sessionId, args) => {
+          presented.push({ sessionId, args })
+          return { kind: 'present-file' }
+        }) as PresentFileFn,
+      })
+      try {
+        await broker.ensureListening()
+        await broker.register('create-present', { includeApprove: false })
+        const result = await withClient(broker, 'create-present', (client) =>
+          client.callTool({ name: 'create_document', arguments: { format: 'html', title: 'Route comparison' } }),
+        )
+
+        expect(result.isError).not.toBe(true)
+        const path = 'Documents/decisions/Route comparison.html'
+        // A windowless (phone-driven) session has no Preview; it keeps the path-only Stage receipt.
+        expect(previewed).toEqual(previewWorks ? [{ sessionId: 'create-present', relPath: path }] : [])
+        expect(presented).toEqual(previewWorks ? [] : [{ sessionId: 'create-present', args: { path } }])
+      } finally {
+        await broker.dispose()
+      }
+    }
+  })
+
+  it('present_file shows a page in Preview unless the source or a line is asked for', async () => {
+    const previewed: string[] = []
+    const presented: unknown[] = []
     const broker = makeBroker(noop, noop, {
-      create: (async () => ({
-        created: true as const,
-        path: 'Documents/decisions/Route comparison.html',
-        title: 'Route comparison',
-        format: 'html' as const,
-        kind: 'decision' as const,
-      })) as CreateDocumentFn,
-      present: (async (sessionId, args) => {
-        presented.push({ sessionId, args })
+      preview: async (_sessionId, relPath) => {
+        previewed.push(relPath)
+        return { url: 'koda-preview://t/page.html' }
+      },
+      present: (async (_sessionId, args) => {
+        presented.push(args)
         return { kind: 'present-file' }
       }) as PresentFileFn,
     })
     try {
       await broker.ensureListening()
-      await broker.register('create-present', { includeApprove: false })
-      const result = await withClient(broker, 'create-present', (client) =>
-        client.callTool({ name: 'create_document', arguments: { format: 'html', title: 'Route comparison' } }),
-      )
+      await broker.register('present-html', { includeApprove: false })
+      const call = (args: Record<string, unknown>) =>
+        withClient(broker, 'present-html', (client) => client.callTool({ name: 'present_file', arguments: args }))
 
-      expect(result.isError).not.toBe(true)
-      // Path only, no body attachment and no view override — the same read-only receipt present_file
-      // itself emits, on the session that made the document.
+      const shown = await call({ path: 'game/page.html' })
+      expect(JSON.parse((shown.content as Array<{ text: string }>)[0].text)).toMatchObject({ surface: 'preview' })
+      await call({ path: 'game/page.html', view: 'file' })
+      await call({ path: 'game/page.html', line: 12 })
+      await call({ path: 'game/sprite.js' })
+
+      expect(previewed).toEqual(['game/page.html'])
       expect(presented).toEqual([
-        { sessionId: 'create-present', args: { path: 'Documents/decisions/Route comparison.html' } },
+        { path: 'game/page.html', view: 'file' },
+        { path: 'game/page.html', line: 12 },
+        { path: 'game/sprite.js' },
       ])
     } finally {
       await broker.dispose()
@@ -597,7 +643,7 @@ describe('create_interactive', () => {
 
       expect(tool).toBeDefined()
       const description = tool!.description ?? ''
-      expect(description).toContain('mini app, not a document')
+      expect(description).toContain('ordinary project built as a normal web app and shown with Preview, not a document')
       expect(description).toContain('not available yet')
       // The boundary the renderer lane depends on: this verb writes ONE file, and the link back into
       // the narrative is the caller's. An agent that assumes otherwise leaves the source unlinked.
@@ -677,13 +723,16 @@ describe('create_interactive', () => {
     }
   })
 
-  it('opens the created HTML view on the Stage beside its source', async () => {
+  it('opens the created HTML view in Preview, where its scripts run', async () => {
     const presented: Array<{ sessionId: string; args: unknown }> = []
     const broker = makeBroker(noop, noop, {
       interactive: (async () => ({ ok: true as const, htmlPath: 'Documents/plans/Route comparison.html' })) as CreateInteractiveFn,
-      present: (async (sessionId, args) => {
-        presented.push({ sessionId, args })
-        return { kind: 'present-file' }
+      preview: async (sessionId, relPath) => {
+        presented.push({ sessionId, args: { path: relPath } })
+        return { url: 'koda-preview://t/view.html' }
+      },
+      present: (async () => {
+        throw new Error('an HTML view should not take the Stage receipt path')
       }) as PresentFileFn,
     })
     try {
@@ -769,37 +818,6 @@ describe('capabilities directory', () => {
         'mcp__koda_broker__preview',
         'mcp__koda_broker__view_preview',
       ])
-      expect(payload.capabilities.some((entry) => entry.id === 'mini-apps')).toBe(false)
-    } finally {
-      await broker.dispose()
-    }
-  })
-
-  it('filters by goal and includes mini apps only when their tools are enabled', async () => {
-    const broker = makeBroker()
-    try {
-      await broker.ensureListening()
-      await broker.register('capabilities-mini', { includeApprove: false, includeMiniApps: true })
-      const result = await withClient(broker, 'capabilities-mini', (client) =>
-        client.callTool({ name: 'capabilities', arguments: { query: 'lifecycle' } }),
-      )
-      const payload = JSON.parse((result.content as Array<{ text: string }>)[0].text) as {
-        capabilities: Array<{ id: string; invoke: string[] }>
-      }
-      expect(payload.capabilities).toEqual([
-        expect.objectContaining({
-          id: 'mini-apps',
-          invoke: expect.arrayContaining(['mcp__koda_broker__app_start', 'mcp__koda_broker__app_status']),
-        }),
-      ])
-
-      const preview = await withClient(broker, 'capabilities-mini', (client) =>
-        client.callTool({ name: 'capabilities', arguments: { query: 'show the app' } }),
-      )
-      const previewPayload = JSON.parse((preview.content as Array<{ text: string }>)[0].text) as {
-        capabilities: Array<{ id: string }>
-      }
-      expect(previewPayload.capabilities.map((entry) => entry.id)).toContain('preview')
     } finally {
       await broker.dispose()
     }

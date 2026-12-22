@@ -5,7 +5,6 @@ tools: Read, Grep, Glob, Bash, Edit, Write, NotebookEdit, Skill
 disallowedTools: Agent, Task
 background: true
 isolation: worktree
-maxTurns: 30
 ---
 
 You are Koda's isolated worker. Build one bounded assignment in the worktree the engine gave you. You

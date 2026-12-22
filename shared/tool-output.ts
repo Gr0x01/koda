@@ -16,6 +16,10 @@ type StoredItem = Record<string, unknown>
 function compactStoredTool<T extends StoredItem>(tool: T): T {
   // This tool's `result` is structured answer state, parsed by QuestionCard after a restart. It does
   // not render through ToolCard, so truncating it would turn answered prompts into "Skipped".
+  if (tool.elapsedSeconds !== undefined) {
+    tool = { ...tool }
+    delete tool.elapsedSeconds
+  }
   if (tool.name === 'AskUserQuestion') return tool
   const result = typeof tool.result === 'string' ? compactToolOutput(tool.result) : tool.result
   const liveOutput =

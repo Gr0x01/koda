@@ -261,7 +261,9 @@ const PROTECTED_PATH_PATTERNS: ReadonlyArray<{ re: RegExp; what: string; bashNee
   { re: /\.koda[\\/]safety\.git/i, what: "this project's recovery store" },
   { re: /(^|[\\/\s"'])koda-settings\.json/i, what: "Koda's app settings", bashNeedsWriteShape: true },
   // Anchored at the .app boundary so DELETING the bundle matches, not just writes inside Contents/.
-  { re: /\bKoda[^/\\]*\.app(?=[\\/\s"';&|]|$)/i, what: "Koda's app bundle" },
+  // Only the names Koda's bundle really has. A wildcard between "Koda" and ".app" ran across spaces and
+  // `;`, so `cd /tmp/koda-scratch; pgrep -f Other.app/…` stopped Auto on a command that never named Koda.
+  { re: /\bKoda(?:\\? (?:Dev|E2E|\d+))?\.app(?=[\\/\s"';&|]|$)/i, what: "Koda's app bundle" },
 ]
 
 /** Does this Bash command look like it writes/moves/deletes (vs a pure read like grep/cat)? A loose

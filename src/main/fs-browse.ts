@@ -599,6 +599,31 @@ interface ProjectDocsDetail {
  *  project can't open 300 descriptors at once (macOS's default soft limit is lower than that). */
 const DOC_META_CONCURRENCY = 24
 
+/** Directory reads and candidate stats in flight at once during the walk. */
+const WALK_CONCURRENCY = 24
+
+interface DocCandidate {
+  full: string
+  rel: string
+  name: string
+}
+
+/** A counting gate: at most `limit` of the wrapped calls run at once, the rest queue FIFO. */
+function createLimiter(limit: number): <T>(fn: () => Promise<T>) => Promise<T> {
+  let active = 0
+  const waiting: (() => void)[] = []
+  return async (fn) => {
+    if (active >= limit) await new Promise<void>((resolve) => waiting.push(resolve))
+    active++
+    try {
+      return await fn()
+    } finally {
+      active--
+      waiting.shift()?.()
+    }
+  }
+}
+
 /** Drop the cached doc list for a root so the next `listProjectDocs` does a fresh walk. Called by the
  *  Documents/ watcher (`docs-watch.ts`) on an on-disk change — otherwise a change inside the TTL window
  *  would re-serve the stale list and the sidebar wouldn't update. */
@@ -615,6 +640,16 @@ export async function listProjectDocs(root: string): Promise<ProjectDoc[]> {
   return (await listProjectDocsDetailed(root)).docs
 }
 
+/** The list plus each doc's prose excerpt from the walk's own head read, so the phone's page-preview
+ *  cards need no second read. The head read is contained by `readContainedRegularFile` against the
+ *  root, so a file swapped to an outside symlink yields no excerpt rather than an escape. */
+export async function listProjectDocsWithExcerpts(
+  root: string,
+): Promise<(ProjectDoc & { excerpt?: string })[]> {
+  const { docs, excerpts } = await listProjectDocsDetailed(root)
+  return docs.map((d) => ({ ...d, excerpt: excerpts.get(d.path) }))
+}
+
 /**
  * The same walk, plus what the Library needs on top of the sidebar's list: each doc's prose excerpt
  * and whether a cap cut the set. One function so there is exactly ONE walk, ONE exclusion set and ONE
@@ -626,65 +661,86 @@ async function listProjectDocsDetailed(root: string): Promise<ProjectDocsDetail>
   const hit = docsListCache.get(realRoot)
   if (hit && Date.now() - hit.at < DOCS_CACHE_TTL_MS) return hit.detail
   const generation = docsCacheGeneration.get(realRoot) ?? 0
-  const docs: ProjectDoc[] = []
-  let scanned = 0
-  // Two different facts. `truncated` reports that the RESULT is partial; `stop` is control flow for a
-  // hard cap. One directory Koda cannot read, or one file that vanishes mid-walk, makes the result
-  // partial without being a reason to abandon the rest of the tree — so a single flag serving both
-  // silently drops every document after the first I/O hiccup, and caches the stump for 10s.
+  // Two different facts. `truncated` reports that the RESULT is partial; a cap is control flow. One
+  // directory Koda cannot read, or one file that vanishes mid-walk, makes the result partial without
+  // being a reason to abandon the rest of the tree.
   let truncated = false
-  let stop = false
+
+  // Directory reads fan out (the walk was ~2s on a big repo, one readdir awaited at a time), but each
+  // directory returns its candidates as an ordered list with child subtrees spliced in at the entry's
+  // position. Flattening in entry order reproduces the old sequential DFS order, so recency ties sort
+  // the same way.
+  const readdirSlots = createLimiter(WALK_CONCURRENCY)
+  // The cap must still bound the WORK, not only the result: a project rooted at a huge folder would
+  // otherwise be read end to end before the slice. Past the cap no new directory is opened. Which files
+  // survive a cut can then depend on read timing, which is acceptable because the result says truncated.
+  let discovered = 0
 
   // `relDir` is carried down rather than recomputed with `relative()` per file: admission now depends
   // on WHERE a file sits (`.html` only under `Documents/`), and asking that question once per entry in
   // a tree this walk already caps at 8,000 files should not cost a path resolution each time.
-  async function walk(dir: string, relDir: string): Promise<void> {
-    if (stop) return // a cap was hit in a sibling frame — stop the whole walk, not just this dir
-    let dirents: import('node:fs').Dirent[]
+  async function walk(dir: string, relDir: string): Promise<DocCandidate[]> {
+    let dirents: import('node:fs').Dirent[] | null
     try {
-      dirents = await readdir(dir, { withFileTypes: true })
+      // The slot covers only the readdir, never the child walks, so a deep tree cannot deadlock on it.
+      // The cap is checked inside the slot: siblings queue up before the count moves, so a check at
+      // entry would still read every queued folder after the cap was crossed.
+      dirents = await readdirSlots(() =>
+        discovered > DOCS.maxFilesScanned ? Promise.resolve(null) : readdir(dir, { withFileTypes: true }),
+      )
     } catch {
       truncated = true
-      return // unreadable dir (permissions) — keep readable rows, but mark the universe partial
+      return [] // unreadable dir (permissions) — keep readable rows, but mark the universe partial
+    }
+    if (!dirents) {
+      truncated = true
+      return []
     }
     // Skip agent-tooling bundles wholesale — their `.md` files are skill/agent/rule content, never the
     // user's writing. Two markers, both Claude Code conventions with no user-folder collision:
     //   • a SKILL.md → this dir is a skill bundle (catches a bundled/`.claude/skills` catalog).
     //   • a `.claude-plugin/` dir → this dir is a plugin root (its agents/, skills/, rules/ subtrees).
-    if (hasLibraryBundleMarker(dirents)) return
+    if (hasLibraryBundleMarker(dirents)) return []
+    const parts: (DocCandidate | Promise<DocCandidate[]>)[] = []
     for (const d of dirents) {
-      if (stop) return
       if (d.isSymbolicLink()) continue // never follow symlinks (escape / cycle risk)
       const full = join(dir, d.name)
       const rel = relDir ? `${relDir}/${d.name}` : d.name
       if (d.isDirectory()) {
         if (isExcludedDocsDir(d.name)) continue
-        await walk(full, rel)
+        parts.push(walk(full, rel))
         continue
       }
       if (!d.isFile() || !isLibraryDocRel(rel) || isNonUserDoc(d.name)) continue
-      if (++scanned > DOCS.maxFilesScanned) {
-        truncated = true
-        stop = true
-        return
-      }
-      let mtimeMs: number
-      try {
-        const current = await lstat(full)
-        if (!current.isFile()) {
-          truncated = true // the file changed shape after readdir; do not follow it
-          continue
-        }
-        mtimeMs = current.mtimeMs
-      } catch {
-        truncated = true
-        continue // vanished between readdir and stat — skip it, but do not call the walk complete
-      }
-      docs.push({ path: full, rel, name: d.name, mtimeMs })
+      discovered++
+      parts.push({ full, rel, name: d.name })
     }
+    const out: DocCandidate[] = []
+    for (const part of parts) {
+      if ('then' in part) out.push(...(await part))
+      else out.push(part)
+    }
+    return out
   }
 
-  await walk(realRoot, '')
+  const found = await walk(realRoot, '')
+  const candidates = found.slice(0, DOCS.maxFilesScanned)
+  if (found.length > candidates.length) truncated = true
+  // lstat runs after the cap so it is bounded by what is kept, and fans out the same way.
+  const stats: (ProjectDoc | null)[] = new Array(candidates.length).fill(null)
+  await mapConcurrent(candidates, WALK_CONCURRENCY, async (c, i) => {
+    try {
+      const current = await lstat(c.full)
+      if (!current.isFile()) {
+        truncated = true // the file changed shape after readdir; do not follow it
+        return
+      }
+      stats[i] = { path: c.full, rel: c.rel, name: c.name, mtimeMs: current.mtimeMs }
+    } catch {
+      truncated = true // vanished between readdir and stat — skip it, but do not call the walk complete
+    }
+  })
+  const docs = stats.filter((d): d is ProjectDoc => d !== null)
   docs.sort((a, b) => b.mtimeMs - a.mtimeMs)
   const kept = docs.slice(0, DOCS.maxDocs)
   // Metadata is read AFTER the sort and the cap, so the added cost is bounded by what's returned

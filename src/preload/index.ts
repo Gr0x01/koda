@@ -193,21 +193,6 @@ const api: KodaApi = {
     return () => ipcRenderer.removeListener(IpcChannels.uiFileCommand, handler)
   },
   deleteProject: (args) => ipcRenderer.invoke(IpcChannels.projectDelete, args),
-  miniAppsList: () => ipcRenderer.invoke(IpcChannels.miniAppsList),
-  miniAppsStart: (args) => ipcRenderer.invoke(IpcChannels.miniAppsStart, args),
-  onMiniAppsChanged: (listener) => {
-    const handler = (): void => listener()
-    ipcRenderer.on(IpcChannels.miniAppsChanged, handler)
-    return () => ipcRenderer.removeListener(IpcChannels.miniAppsChanged, handler)
-  },
-  miniAppsFront: (args) => ipcRenderer.invoke(IpcChannels.miniAppsFront, args),
-  onFrontFace: (listener) => {
-    const handler = (_e: IpcRendererEvent, dir: string): void => listener(dir)
-    ipcRenderer.on(IpcChannels.uiFrontFace, handler)
-    return () => ipcRenderer.removeListener(IpcChannels.uiFrontFace, handler)
-  },
-  miniAppsBridgeInfo: () => ipcRenderer.invoke(IpcChannels.miniAppsBridgeInfo),
-  miniAppsSetBridgeConsent: (args) => ipcRenderer.invoke(IpcChannels.miniAppsSetBridgeConsent, args),
   onApprovalRequest: (listener) => {
     const handler = (_e: IpcRendererEvent, req: ApprovalRequest) => listener(req)
     ipcRenderer.on(IpcChannels.approvalRequest, handler)
@@ -357,6 +342,7 @@ const api: KodaApi = {
   },
   getBillingState: () => ipcRenderer.invoke(IpcChannels.billingGetState),
   getUsageHistory: () => ipcRenderer.invoke(IpcChannels.usageGetHistory),
+  getApiUsage: () => ipcRenderer.invoke(IpcChannels.usageGetApi),
   getUsageScanSummary: () => ipcRenderer.invoke(IpcChannels.usageGetScanSummary),
   saveApiKey: (key) => ipcRenderer.invoke(IpcChannels.billingSaveApiKey, key),
   removeApiKey: () => ipcRenderer.invoke(IpcChannels.billingRemoveApiKey),

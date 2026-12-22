@@ -15,6 +15,7 @@ import {
   activeEditor,
   stageVisible,
   PREVIEW_SURFACE_ID,
+  takeEditPreview,
 } from './store'
 import { connectApprovals } from './approval-catchup'
 import { openLibrary } from './library/LibraryHost'
@@ -131,7 +132,7 @@ export function useEngineBridge(): void {
   useEffect(
     () =>
       window.koda.onPreviewShow((url, sessionId, restart) => {
-        openPreview(url, { respectPin: true, sessionId })
+        openPreview(url, { respectPin: true, sessionId, followEdit: takeEditPreview(sessionId) })
         rememberPreview(sessionId, restart)
       }),
     [openPreview, rememberPreview],

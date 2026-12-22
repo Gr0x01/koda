@@ -226,6 +226,9 @@ beforeEach(() => {
     archiveWriteFailed: false,
     archiveRestoreFailed: false,
     rateLimits: {},
+    billingMode: 'subscription',
+    apiActive: false,
+    billingFallbackPrompt: null,
     completionBySession: {},
   })
 })
@@ -1687,6 +1690,42 @@ describe('account usage ownership', () => {
 
     expect(useWorkspace.getState().rateLimits.claude).toEqual({ five_hour: info('five_hour', 42) })
   })
+
+  it.each(['seven_day_fable', 'seven_day_opus', 'unknown_future_limit'])(
+    'keeps subscription billing when only %s is exhausted',
+    async (rateLimitType) => {
+      const getBillingState = vi.fn(async () => ({ mode: 'auto', apiActive: false }))
+      installBridge({ getBillingState })
+      useWorkspace.setState({ billingMode: 'auto' })
+      const allModels = { ...info('seven_day', 88), status: 'warning' }
+      const blocked = { ...info(rateLimitType, 100), status: 'rejected', resetsAt: allModels.resetsAt }
+      for (const row of [allModels, blocked])
+        useWorkspace.getState().applyEngineEvent({
+          type: 'RateLimitUpdate', sessionId: 'account-usage', engine: 'claude', info: row,
+        })
+      await delay()
+      expect(useWorkspace.getState().rateLimits.claude[rateLimitType]).toEqual(blocked)
+      expect(useWorkspace.getState().billingFallbackPrompt).toBeNull()
+      expect(getBillingState).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['five_hour', 'seven_day', 'weekly'])(
+    'still offers explicit API fallback for a rejected %s plan window',
+    async (rateLimitType) => {
+      const getBillingState = vi.fn(async () => ({ mode: 'auto', apiActive: false }))
+      const activateApiFallback = vi.fn(async () => ({ mode: 'auto', apiActive: true }))
+      installBridge({ getBillingState, activateApiFallback })
+      useWorkspace.setState({ billingMode: 'auto' })
+      const blocked = { ...info(rateLimitType, 100), status: 'rejected' }
+      useWorkspace.getState().applyEngineEvent({
+        type: 'RateLimitUpdate', sessionId: 'account-usage', engine: 'claude', info: blocked,
+      })
+      await delay()
+      expect(useWorkspace.getState().billingFallbackPrompt).toEqual({ resetsAt: blocked.resetsAt })
+      expect(activateApiFallback).not.toHaveBeenCalled()
+    },
+  )
 
   it('hydrates main\'s global bootstrap but does not persist it back into the project', () => {
     useWorkspace.getState().hydrate({

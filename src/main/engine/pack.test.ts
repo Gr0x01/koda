@@ -10,7 +10,6 @@ import {
   codexPackMarker,
   deepReviewPluginVersion,
   DEEP_REVIEW_PLUGIN_NAME,
-  GATED_PACK_SKILLS,
   kodaPlaybooksExpected,
   loadPackRules,
   loadPresentation,
@@ -20,7 +19,6 @@ import {
   readProjectCard,
   resolveDeepReviewPlugin,
   resolvePack,
-  resolveStagingPack,
 } from './pack'
 
 const bundledClaude = join(
@@ -70,28 +68,15 @@ describe('ambient context assembly', () => {
     expect(wired.length).toBeLessThan(5_000)
   })
 
-  it('routes private self-use toward Koda mini apps without hijacking standalone products', () => {
+  it('routes private self-use through ordinary new work, with no mini-app route', () => {
     const cwd = project()
     for (const engine of ['claude', 'codex'] as const) {
-      const text = assembleGuardrailText({ cwd, brokerWired: true, miniAppsWired: true, engine })
-      expect(text).toContain('wants an app for their own use')
-      expect(text).toContain('has not asked for a standalone destination')
-      expect(text).toContain('intend to publish or distribute it')
-      expect(text).toContain('including a game')
-      expect(text).toContain('use the normal project route')
-      expect(text).toContain('Do not infer a mini app merely from the word app')
-      expect(text).not.toContain('app with its own screen or data')
-      expect(text.length).toBeLessThan(5_000)
+      const text = assembleGuardrailText({ cwd, brokerWired: true, engine })
+      expect(text).not.toContain('create-mini-app')
+      expect(text).not.toContain('mini app')
     }
-
     const shaping = readFileSync(join(resolvePack()!.dir, 'skills', 'shape-new-work', 'SKILL.md'), 'utf8')
-    expect(shaping).toContain("Private apps for the user's own use with no standalone destination")
-
-    const recipe = readFileSync(
-      join(resolveStagingPack()!.dir, 'skills', 'create-mini-app', 'SKILL.md'),
-      'utf8',
-    )
-    expect(recipe).toContain('Do not use when the user wants to publish or distribute it')
+    expect(shaping).not.toContain('create-mini-app')
   })
 
   it('bounds and sanitizes the card, and fails soft to the folder name', () => {
@@ -117,7 +102,7 @@ describe('ambient context assembly', () => {
       'The private internal repo is canonical; public code moves only through the publish script. Model calls and billing stay engine-owned. Read repo-topology before Git or release work.'
     writeFileSync(
       join(cwd, '.koda', 'memory', 'project-card.md'),
-      `What: Koda is a conversation-first Mac app with an iPhone control head.\nNow: Mini-app make-and-run is the product focus.\nCritical: ${critical}`,
+      `What: Koda is a conversation-first Mac app with an iPhone control head.\nNow: Documents and Preview are the product focus.\nCritical: ${critical}`,
     )
 
     const card = readProjectCard(cwd)
@@ -160,13 +145,12 @@ describe('ambient context assembly', () => {
     const rules = loadPackRules(resolvePack()!.dir)!
     const text = assemblePackRules(
       rules,
-      new Set(['skill:fan-out-work', 'skill:finish-work', 'skill:review-work', 'skill:create-mini-app']),
-      { miniAppsWired: true, orchestratorSession: true, critiqueOn: true },
+      new Set(['skill:fan-out-work', 'skill:finish-work', 'skill:review-work']),
+      { orchestratorSession: true, critiqueOn: true },
     )
     expect(text).not.toContain('load `fan-out-work`')
     expect(text).not.toContain('load `finish-work`')
     expect(text).not.toContain('load `review-work`')
-    expect(text).not.toContain('load `create-mini-app`')
   })
 
   it('distinguishes an intentionally disabled playbook catalog from a load failure', () => {
@@ -178,7 +162,6 @@ describe('ambient context assembly', () => {
     )
     expect(kodaPlaybooksExpected(cwd)).toBe(false)
     expect(kodaPlaybooksExpected(cwd, { includeBrowser: true })).toBe(true)
-    expect(kodaPlaybooksExpected(cwd, { includeGated: true })).toBe(true)
   })
 
   it('removes a route when two project folders ambiguously claim its playbook identity', () => {
@@ -227,7 +210,7 @@ describe('ambient context assembly', () => {
     const presentation = loadPresentation(pack.dir)!
     const ids = new Set(rules.groups.flatMap((group) => group.rules.map((rule) => rule.id)))
     expect(rules.groups.find((group) => group.id === 'constitution')?.rules).toHaveLength(13)
-    expect(rules.groups.find((group) => group.id === 'routes')?.rules).toHaveLength(5)
+    expect(rules.groups.find((group) => group.id === 'routes')?.rules).toHaveLength(4)
     expect(presentation.map((principle) => principle.id)).toEqual([
       'work-like-this',
       'thinks-it-through',
@@ -398,16 +381,7 @@ describe('memory library health', () => {
   })
 })
 
-describe('gated mini-app recipe', () => {
-  it('keeps create-mini-app in staging until the feature graduates', () => {
-    const staging = resolveStagingPack()!
-    expect(readFileSync(join(staging.dir, 'skills', 'create-mini-app', 'SKILL.md'), 'utf8')).toContain(
-      'name: create-mini-app',
-    )
-    expect(GATED_PACK_SKILLS).toContain('create-mini-app')
-    expect(CODEX_PACK_SKILLS).not.toContain('create-mini-app')
-  })
-
+describe('Codex pack marker', () => {
   it('keys the immutable Codex catalog by content versions, not per-session capability flags', () => {
     expect(codexPackMarker('0.1.10', null)).toMatch(/^0\.1\.10:pack\d+:drnone$/)
     expect(codexPackMarker('0.1.10', '0.2.0')).not.toBe(codexPackMarker('0.1.10', '0.1.0'))

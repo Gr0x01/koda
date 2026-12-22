@@ -11,15 +11,16 @@
  *   OPENAI_API_KEY=sk-… npm run test:engine-contract-codex                          # bundled/dev codex
  *   OPENAI_API_KEY=sk-… KODA_CODEX_CANDIDATE=/tmp/codex npm run test:engine-contract-codex   # a candidate
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type { EngineEvent } from '@shared/ipc'
+import { app } from 'electron'
+import type { EngineEvent, ResumeCursor } from '@shared/ipc'
 import type { EngineSession } from '../../src/main/engine/adapter'
-import { startCodexSession } from '../../src/main/engine/codex-driver'
+import { codexThreadId, startCodexSession } from '../../src/main/engine/codex-driver'
 import { resolveEnginePath } from '../../src/main/engine/binary'
 import { buildEngineEnv } from '../../src/main/engine/env'
 
@@ -29,12 +30,12 @@ import { buildEngineEnv } from '../../src/main/engine/env'
  * CODEX_HOME via `codex login --with-api-key` (key on stdin). This is the CI auth path (no ChatGPT OAuth
  * headless); `buildEngineEnv({engineId:'codex'})` supplies CODEX_HOME and strips the ambient env key.
  */
-function loginCodexWithApiKey(apiKey: string): void {
+function loginCodexWithApiKey(apiKey: string, profile: string): void {
   const bin = CANDIDATE ?? resolveEnginePath({ binaryName: 'codex' }).path
   const env = buildEngineEnv(process.env, { engineId: 'codex' })
   const home = env.CODEX_HOME as string
+  expect(home).toBe(join(profile, 'codex'))
   mkdirSync(home, { recursive: true })
-  rmSync(join(home, 'auth.json'), { force: true }) // drop any stale ChatGPT login copied in earlier
   execFileSync(bin, ['login', '--with-api-key'], { input: apiKey, env, stdio: ['pipe', 'ignore', 'ignore'] })
 }
 
@@ -47,11 +48,12 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 class Harness {
   readonly events: EngineEvent[] = []
   readonly session: EngineSession
-  constructor(sessionId: string, cwd: string) {
+  constructor(sessionId: string, cwd: string, resumeCursor?: ResumeCursor) {
     this.session = startCodexSession((e) => this.events.push(e), {
       sessionId,
       cwd,
-      // No tools are needed for the checks below; deny anything the model tries so a turn can't hang.
+      resumeCursor,
+      // The file-read probe runs inside the normal read-only sandbox. Never grant escalation.
       decide: async () => ({ kind: 'deny' }),
       ...(CANDIDATE ? { binaryPath: CANDIDATE } : {}),
       ...(API_KEY ? { env: { apiMode: true, apiKey: API_KEY } } : {}),
@@ -63,12 +65,16 @@ class Harness {
   ): Promise<{ event: EngineEvent; index: number }> {
     const t0 = Date.now()
     while (Date.now() - t0 < timeout) {
-      const idx = this.events.findIndex((e, i) => i >= from && match(e))
-      if (idx >= 0) return { event: this.events[idx], index: idx }
-      const fatal = this.events.find(
-        (e, i) => i >= from && e.type === 'EngineError' && (e as Extract<EngineEvent, { type: 'EngineError' }>).fatal,
-      )
-      if (fatal) throw new Error(`fatal engine error while awaiting ${label}: ${(fatal as any).message}`)
+      // A retryable engine warning may precede success. Diagnose it only when the turn actually fails.
+      for (let i = from; i < this.events.length; i++) {
+        const event = this.events[i]
+        if (event.type === 'EngineError' && (event.fatal || event.category === 'resumeMiss')) throw new Error(`awaiting ${label}: ${event.message}`)
+        if (event.type === 'TurnComplete' && event.stopReason) {
+          const messages = this.events.slice(from, i).flatMap(e => e.type === 'EngineError' ? [e.message] : [])
+          throw new Error(`awaiting ${label}: ${event.stopReason} ${messages.join(' | ')}`)
+        }
+        if (match(event)) return { event, index: i }
+      }
       await sleep(100)
     }
     throw new Error(`timed out (${timeout}ms) awaiting ${label}; last seen: ${this.events.slice(-6).map((e) => e.type).join(', ')}`)
@@ -92,6 +98,8 @@ const blockText = (events: EngineEvent[]): string =>
 
 describe.skipIf(!API_KEY)('codex engine contract', () => {
   const sessionId = randomUUID()
+  const memoryWord = randomUUID()
+  let profile: string
   let cwd: string
   let h: Harness
   let firstTurn: EngineEvent[]
@@ -99,15 +107,29 @@ describe.skipIf(!API_KEY)('codex engine contract', () => {
 
   beforeAll(async () => {
     // Seed the isolated CODEX_HOME with an api-key login before any codex spawn (env key alone is ignored).
-    loginCodexWithApiKey(API_KEY!)
+    // Codex refuses to create helper aliases under the system temp directory. Give this suite
+    // its own private app profile under the user's home, as it has in an installed Koda.
+    profile = mkdtempSync(join(homedir(), '.koda-contract-'))
+    const getPath = app.getPath.bind(app)
+    vi.spyOn(app, 'getPath').mockImplementation(name => name === 'userData' ? profile : getPath(name))
+    loginCodexWithApiKey(API_KEY!, profile)
     cwd = mkdtempSync(join(tmpdir(), 'koda-codex-contract-'))
     h = new Harness(sessionId, cwd)
-    firstTurn = await h.runTurn('Reply with exactly the word PONG and nothing else.', 180_000)
+    firstTurn = await h.runTurn(
+      `Remember this verification code for later in the conversation: ${memoryWord}. Reply with exactly PONG.`,
+      180_000,
+    )
     firstComplete = firstTurn.find((e) => e.type === 'TurnComplete') as Extract<EngineEvent, { type: 'TurnComplete' }>
   }, 240_000)
 
   afterAll(async () => {
-    await h?.session.dispose().catch(() => {})
+    try {
+      await h?.session.dispose()
+    } finally {
+      vi.restoreAllMocks()
+      if (profile) rmSync(profile, { recursive: true, force: true })
+      if (cwd) rmSync(cwd, { recursive: true, force: true })
+    }
   })
 
   it('Check 1 — init: SessionStarted carries a model', () => {
@@ -143,9 +165,13 @@ describe.skipIf(!API_KEY)('codex engine contract', () => {
     await h.waitFor((e) => e.type === 'AssistantDelta', { from, timeout: 90_000, label: 'AssistantDelta (count)' })
     h.session.interrupt()
     await h.waitFor((e) => e.type === 'TurnComplete', { from, timeout: 90_000, label: 'TurnComplete (interrupted)' })
-    // Proof of life: a brand-new turn on the SAME process still works.
-    const turn = await h.runTurn('Reply with exactly the word ALIVE and nothing else.')
-    expect(blockText(turn)).toContain('ALIVE')
+    // A fresh answer from the same process proves both recovery and working shell tools.
+    // Only the file carries the nonce, so a model cannot echo the prompt to pass.
+    const nonce = randomUUID()
+    writeFileSync(join(cwd, 'contract-proof.txt'), nonce + '\n')
+    const turn = await h.runTurn('Run `cat contract-proof.txt` in the current directory and reply with its contents.')
+    expect(turn.some(e => e.type === 'ToolResult' && !e.isError && e.output.includes(nonce))).toBe(true)
+    expect(blockText(turn)).toContain(nonce.toUpperCase())
   })
 
   it('Check 5 — two collaboration children stay nested and cannot complete the parent turn early', async () => {
@@ -190,4 +216,18 @@ describe.skipIf(!API_KEY)('codex engine contract', () => {
     expect(parentAnswers.map((event) => event.markdown).join('\n').toUpperCase()).toContain('SYNTHESIZED')
     expect(turn.filter((event) => event.type === 'TurnComplete')).toHaveLength(1)
   }, 210_000)
+
+  it('Check 6 — a new process resumes the same thread with its earlier context', async () => {
+    const cursor = h.events.filter(e => e.type === 'ResumeCursorUpdated').at(-1)?.cursor
+    const threadId = codexThreadId(cursor)
+    expect(cursor?.resumable).toBe(true)
+    expect(threadId).toBeTruthy()
+    await h.session.dispose()
+    h = new Harness(sessionId, cwd, cursor)
+    const turn = await h.runTurn('Reply with the verification code from my first message. Use no tools.')
+    expect(has(turn, 'SessionStarted')).toBe(true)
+    expect(has(turn, 'ToolRequested')).toBe(false)
+    expect(blockText(turn)).toContain(memoryWord.toUpperCase())
+    expect(codexThreadId(turn.filter(e => e.type === 'ResumeCursorUpdated').at(-1)?.cursor)).toBe(threadId)
+  }, 150_000)
 })

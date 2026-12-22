@@ -11,7 +11,7 @@ import { CREATE_DOCUMENT_GUIDANCE, CREATE_INTERACTIVE_GUIDANCE } from './server'
  *   - durable prose (writing / revising / citing / maintaining) → a Markdown document
  *   - interactive (comparing / inspecting / navigating / tuning) → a self-contained HTML document
  *   - office handoff (a Word workflow, print, or signature)      → DOCX/PDF, which Koda cannot make yet
- *   - recurring workflow with persistent data                    → a mini app, NOT a document
+ *   - recurring workflow with persistent data                    → an ordinary project, NOT a document
  *
  * This pins the CONTRACT: the create verbs' guidance carries each of the four branches, and format
  * resolution agrees about which target each branch names. It deliberately does NOT prove that a live
@@ -59,12 +59,12 @@ const CASES: RoutingCase[] = [
     markers: ['Word workflow', 'Koda cannot produce yet'],
   },
   {
-    branch: 'recurring workflow → mini app (not a document)',
+    branch: 'recurring workflow → ordinary project (not a document)',
     ask: 'I want a habit tracker I open every day that remembers my streak.',
     artifactPath: null,
     format: null,
     creatable: false,
-    markers: ['mini app, NOT a document'],
+    markers: ['ordinary project, NOT a document'],
   },
 ]
 
@@ -99,10 +99,10 @@ describe('document routing contract', () => {
   })
 
   it('create_interactive restates the same routing rule and its write-one-file boundary', () => {
-    // The selection → view move carries the interactive, mini-app, and office-handoff branches too, so
+    // The selection → view move carries the interactive, ordinary-project, and office-handoff branches too, so
     // a passage is never forced into the wrong artifact from the selection route either.
     expect(CREATE_INTERACTIVE_GUIDANCE).toContain('comparing, inspecting, navigating, or tuning')
-    expect(CREATE_INTERACTIVE_GUIDANCE).toContain('mini app, not a document')
+    expect(CREATE_INTERACTIVE_GUIDANCE).toContain('ordinary project built as a normal web app and shown with Preview, not a document')
     expect(CREATE_INTERACTIVE_GUIDANCE).toContain('not available yet')
     expect(CREATE_INTERACTIVE_GUIDANCE).toContain('does not touch the source document')
   })

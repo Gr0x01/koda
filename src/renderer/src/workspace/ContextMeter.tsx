@@ -15,7 +15,7 @@ import { Menu } from '../motion'
 const GREEN = 0.6
 const AMBER = 0.85
 
-function ratioOf(c: ContextUsage): number | null {
+export function ratioOf(c: ContextUsage): number | null {
   if (!c.contextWindow) return null
   return Math.min(1, c.contextTokens / c.contextWindow)
 }

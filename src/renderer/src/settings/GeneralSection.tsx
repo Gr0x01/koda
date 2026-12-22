@@ -25,7 +25,6 @@ export function GeneralSection() {
   const [notifications, setNotifications] = useState<boolean | null>(null)
   const [usageResetNotify, setUsageResetNotify] = useState<boolean | null>(null)
   const [providerStatusNotify, setProviderStatusNotify] = useState<boolean | null>(null)
-  const [daySessions, setDaySessions] = useState<boolean | null>(null)
   const [critiquePass, setCritiquePass] = useState<boolean | null>(null)
   const [suggestVersionMessage, setSuggestVersionMessage] = useState<boolean | null>(null)
   const [generatedTextModel, setGeneratedTextModel] = useState<TextGenerationModel | null>(null)
@@ -39,7 +38,6 @@ export function GeneralSection() {
       setNotifications(s.notificationsEnabled)
       setUsageResetNotify(s.usageResetNotify)
       setProviderStatusNotify(s.providerStatusNotify)
-      setDaySessions(s.appDaySessions)
       setCritiquePass(s.critiquePass)
       setSuggestVersionMessage(s.suggestVersionMessage)
       setGeneratedTextModel(s.textGenerationModel)
@@ -68,11 +66,6 @@ export function GeneralSection() {
   const toggleProviderStatusNotify = (next: boolean): void => {
     setProviderStatusNotify(next)
     window.koda.updateSettings({ providerStatusNotify: next }).catch(console.error) // main reads it live
-  }
-
-  const toggleDaySessions = (next: boolean): void => {
-    setDaySessions(next)
-    window.koda.updateSettings({ appDaySessions: next }).catch(console.error) // both heads read it live
   }
 
   const toggleCritiquePass = (next: boolean): void => {
@@ -143,23 +136,6 @@ export function GeneralSection() {
               checked={providerStatusNotify ?? true}
               onChange={toggleProviderStatusNotify}
               label="Provider back up"
-            />
-          }
-        />
-      </SettingsSection>
-
-      <SettingsSection
-        title="Apps"
-        note="Off keeps one running conversation per app instead."
-      >
-        <SettingsRow
-          label="A new conversation each day"
-          description="Start a fresh conversation named for the day each time you use an app's ask-or-fix line, so a month of logging reads as a month of dated chats."
-          control={
-            <Toggle
-              checked={daySessions ?? true}
-              onChange={toggleDaySessions}
-              label="A new conversation each day"
             />
           }
         />

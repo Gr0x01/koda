@@ -70,11 +70,10 @@ export const CLAUDE_PROFILE: EngineProfile = {
   disableUpdaterEnv: { DISABLE_AUTOUPDATER: '1' },
   apiKeyEnvVar: 'ANTHROPIC_API_KEY',
   billingModeSetting: 'billingMode',
-  // Claude delegation stays deliberately flat and small. Per-Agent foreground enforcement rides the
+  // Claude delegation stays flat. Per-Agent foreground enforcement rides the
   // bundled pack's PreToolUse hook; the global DISABLE_BACKGROUND_TASKS flag cannot be used because it
   // also disables Koda's explicit `background: true` scout/worker profiles.
   extraEnv: () => ({
-    CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: '3',
     CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: '1',
   }),
 }

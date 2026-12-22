@@ -37,7 +37,7 @@ export type TurnItem = (
       turnFailure?: TurnFailureEnvelope
     }
   | { kind: 'assistant'; markdown: string }
-  | { kind: 'tool'; toolUseId: string; name: string; input: unknown; liveOutput?: string; result?: string; isError?: boolean }
+  | { kind: 'tool'; toolUseId: string; name: string; input: unknown; liveOutput?: string; elapsedSeconds?: number; result?: string; isError?: boolean }
   | { kind: 'notice'; text: string }
   | { kind: 'canvas'; docTitle: string; instruction: string; selectedWords?: number }
   | { kind: 'thinking'; estimatedTokens?: number; active: boolean }
@@ -49,7 +49,7 @@ export type TurnItem = (
 /** A subagent's own inner work, rendered nested inside its card. */
 export type SubagentChildData = (
   | { kind: 'assistant'; markdown: string }
-  | { kind: 'tool'; toolUseId: string; name: string; input: unknown; liveOutput?: string; result?: string; isError?: boolean }
+  | { kind: 'tool'; toolUseId: string; name: string; input: unknown; liveOutput?: string; elapsedSeconds?: number; result?: string; isError?: boolean }
 ) & { replaySeq?: number }
 
 /** Same, with a stable React identity. */

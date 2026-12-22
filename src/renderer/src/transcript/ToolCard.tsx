@@ -22,12 +22,14 @@ export const ToolCard = memo(function ToolCard({
   name,
   input,
   liveOutput,
+  elapsedSeconds,
   result,
   isError,
 }: {
   name: string
   input: unknown
   liveOutput?: string
+  elapsedSeconds?: number
   result?: string
   isError?: boolean
 }) {
@@ -53,6 +55,9 @@ export const ToolCard = memo(function ToolCard({
       <span className="truncate font-mono text-xs text-text-muted/75 transition-colors group-hover:text-text">
         {summary}
       </span>
+      {pending && elapsedSeconds !== undefined && (
+        <span className="shrink-0 text-xs tabular-nums text-text-muted">{elapsedSeconds}s elapsed</span>
+      )}
     </>
   )
   const rowClass =

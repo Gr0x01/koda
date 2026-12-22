@@ -134,7 +134,7 @@ test('Agents is a launch-order roster with one inline detail and fluid narrow la
     await expect(roster.getByText(/2 working.*2 done.*1 failed/)).toBeVisible()
     await expect(roster.getByText(/settled/i)).toHaveCount(0)
 
-    const rows = roster.locator('[data-agent-entry] > button[aria-expanded]')
+    const rows = roster.locator('[data-agent-entry] > button[aria-expanded], [data-agent-entry] > div > button[aria-expanded]')
     await expect(rows).toHaveCount(4)
     await expect(rows.nth(0)).toContainText('Audit repository contracts')
     await expect(rows.nth(1)).toContainText('Fresh judge')
@@ -145,7 +145,7 @@ test('Agents is a launch-order roster with one inline detail and fluid narrow la
     ).toBeVisible()
     await expect(rows.nth(3)).toContainText('Repair renderer surface')
     const stopAgent = roster.locator(
-      '[data-agent-entry="subagent"] > button[aria-label="Stop Repair renderer surface"]',
+      '[data-agent-entry="subagent"] > div > button[aria-label="Stop Repair renderer surface"]',
     )
     await expect(stopAgent).toBeVisible()
     await expect(stopAgent).toHaveText('')
@@ -155,7 +155,7 @@ test('Agents is a launch-order roster with one inline detail and fluid narrow la
     await expect(rows.filter({ hasText: 'Parallel review' })).toHaveAttribute('aria-expanded', 'true')
     await roster.getByRole('button', { name: /Repair renderer surface.*Checking intrinsic widths/ }).first().click()
     await expect(rows.filter({ hasText: 'Repair renderer surface' })).toHaveAttribute('aria-expanded', 'true')
-    await expect(roster.locator('[data-agent-entry] > button[aria-expanded="true"]')).toHaveCount(1)
+    await expect(roster.locator('[data-agent-entry] > button[aria-expanded="true"], [data-agent-entry] > div > button[aria-expanded="true"]')).toHaveCount(1)
     await expect(roster.locator('[data-agent-details]')).toHaveCount(1)
     await expect(roster.locator('[data-agent-details] button[aria-label="Stop Repair renderer surface"]')).toHaveCount(0)
     await expect(roster.getByText('Keep the mobile card intact', { exact: false })).toBeVisible()

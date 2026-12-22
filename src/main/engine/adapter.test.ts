@@ -140,6 +140,12 @@ describe('Claude driver: delegated task ownership', () => {
     )
     child.stdout.write(
       `${JSON.stringify({
+        type: 'tool_progress', heartbeat: true, tool_use_id: 'child-command',
+        parent_tool_use_id: 'agent-parent', tool_name: 'Bash', elapsed_time_seconds: 12,
+      })}\n`,
+    )
+    child.stdout.write(
+      `${JSON.stringify({
         type: 'system',
         subtype: 'task_started',
         parent_tool_use_id: 'agent-parent',
@@ -171,6 +177,9 @@ describe('Claude driver: delegated task ownership', () => {
     )
     await tick()
 
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'ToolProgress', id: 'child-command', output: '', elapsedSeconds: 12, parentToolUseId: 'agent-parent',
+    }))
     expect(events.filter((event) => event.type.startsWith('Subagent'))).toEqual([])
     expect(events).toContainEqual(
       expect.objectContaining({
@@ -441,6 +450,28 @@ describe('Claude driver: spawn shape and resume miss', () => {
     expect(errors).toHaveLength(1)
     expect(errors[0].fatal).toBe(true)
     expect(errors[0].category).toBeUndefined()
+  })
+})
+
+describe('Claude turn cost', () => {
+  const result = (cost: number, output: number) =>
+    `${JSON.stringify({ type: 'result', subtype: 'success', total_cost_usd: cost, modelUsage: { 'claude-opus-5-6': { inputTokens: 2, outputTokens: output, costUSD: cost } } })}\n`
+
+  const empty = `${JSON.stringify({ type: 'result', subtype: 'success', total_cost_usd: 0, modelUsage: {} })}\n`
+
+  it('reports what each turn added, not the conversation total the engine sends', async () => {
+    const child = new FakeClaudeProcess()
+    spawnMock.mockReturnValue(child)
+    const events: EngineEvent[] = []
+    startClaudeSession((e) => events.push(e), { sessionId: 'cost-1', cwd: '/tmp/koda-cost-test' })
+    for (const line of [result(0.5, 10), result(0.75, 25), empty, result(0.75, 25)]) child.stdout.write(line)
+    await tick()
+
+    const turns = events.filter((e): e is Extract<EngineEvent, { type: 'TurnComplete' }> => e.type === 'TurnComplete')
+    expect(turns.map((t) => t.costEstimate)).toEqual([0.5, 0.25, undefined, 0])
+    expect(turns.map((t) => t.models?.[0]?.outputTokens)).toEqual([10, 15, undefined, undefined])
+    const cursor = events.filter((e) => e.type === 'ResumeCursorUpdated').at(-1)
+    expect(cursor).toMatchObject({ cursor: { data: { reported: { costUsd: 0.75 } } } })
   })
 })
 

@@ -242,6 +242,17 @@ function runUserGit(
   })
 }
 
+/** Just "is this a work tree?": one spawn, for callers that read only `isRepo` (the phone's changes
+ *  poll) and must not pay `detectRepo`'s four. */
+export async function isInsideWorkTree(projectDir: string): Promise<boolean> {
+  try {
+    const { stdout } = await runUserGit(projectDir, ['rev-parse', '--is-inside-work-tree'])
+    return stdout.trim() === 'true'
+  } catch {
+    return false
+  }
+}
+
 /** Is this project inside a git repo, and is it the repo root or a subdir of one? */
 export async function detectRepo(projectDir: string): Promise<RepoInfo> {
   try {

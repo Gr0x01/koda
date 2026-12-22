@@ -4,6 +4,7 @@ import { AnimatePresence, duration, ease, motion } from '../motion'
 import { useWorkspace } from './store'
 import { followRefusalCopy, followSession } from './session-href'
 import { classifyStageHref } from '@shared/stage-links'
+import { resolveDocFormat } from '@shared/document-contract'
 
 /**
  * Desktop-only: makes local-file links inside assistant markdown open in the Stage
@@ -58,10 +59,20 @@ export function StageLinkProvider({ children }: { children: ReactNode }) {
           const cwd = activeId ? state.sessions[activeId]?.cwd : state.projectPath
           const absolute = target.absolutePath ?? (cwd ? `${cwd.replace(/\/+$/, '')}/${target.path}` : null)
           if (!absolute) return reportRefusal("Koda couldn't place that file on this Stage.")
-          openFile(absolute, target.line, {
-            ...(target.line !== undefined ? { view: 'file' as const } : {}),
-            gotoColumn: target.column,
-          })
+          const open = (): void =>
+            openFile(absolute, target.line, {
+              ...(target.line !== undefined ? { view: 'file' as const } : {}),
+              gotoColumn: target.column,
+            })
+          // A linked page opens in Preview, where its own images and scripts load; the Stage's document
+          // frame admits only the one file. A link to a source line still means the source.
+          if (activeId && target.line === undefined && resolveDocFormat(target.path) === 'html') {
+            // A click is the user's own hand, so it takes the Stage even when the Stage is pinned.
+            return void window.koda
+              .previewRestart(activeId, { kind: 'static', relPath: target.path })
+              .then(() => useWorkspace.getState().bringPreviewToStage(), open)
+          }
+          open()
         })
         .catch(() => reportRefusal("Koda couldn't open that local link."))
       return true

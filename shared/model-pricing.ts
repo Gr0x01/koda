@@ -1,21 +1,6 @@
 /**
- * Published per-token list prices, used for ONE derived figure: how much the cache saved.
- *
- * Everything else in the Usage view is the engine's own measured cost. This table exists because the
- * engine reports a single `costUSD` per model and never says what the same tokens would have cost
- * without the cache — that counterfactual is `measured tokens × published rate`, so we need the rates.
- * Nothing here is a projection: no forecast, no burn rate, no "at this pace" (see the usage-tracker
- * lesson — measured facts only).
- *
- * SOURCE, and the rule for editing it: the Anthropic list prices below are the published pricing page,
- * https://platform.claude.com/docs/en/about-claude/pricing (verified 2026-10-07). The cache
- * multipliers are the same page's cache economics: a cache read is 0.1x the base input price (0.025x
- * on Fable/Mythos 5.1 and 0.05x on Opus 5.5 and Sonnet 5.5, carried per-row) and a 5-minute cache
- * write is 1.25x. Haiku 5.5 is the one model priced by prompt length, carried per-row as `longPrompt`. A model we cannot cite a published rate for is NOT priced — it gets a tokens-only row
- * rather than an invented number. That
- * includes every OpenAI/Codex model (Koda has no published-rate source wired for them) and every
- * engine alias (`opus`, `sonnet`, `opusplan`, …), which resolve to a concrete model we can't see from
- * the id alone.
+ * Published standard rates for measured usage and cache savings. Every row cites the provider's
+ * price list. Unlisted models and ambiguous aliases stay tokens-only.
  */
 
 /** $ per million tokens, at the published list rate. */
@@ -26,9 +11,9 @@ export type PublishedRate = {
    *  CACHE_READ_MULTIPLIER (Fable/Mythos 5.1 publish $0.25/MTok on $10 input = 0.025x; Opus 5.5
    *  publishes $0.20/MTok on $4 input = 0.05x). */
   cacheReadMultiplier?: number
-  /** The base pair for a request whose prompt exceeds LONG_PROMPT_TOKENS, on the one model that
-   *  publishes a second tier (Haiku 5.5). Cache multipliers apply to it unchanged. */
-  longPrompt?: { inputPerMTok: number; outputPerMTok: number }
+  /** The base pair for a request whose prompt exceeds `overTokens`, on models that publish a second
+   *  tier. Cache multipliers apply to it unchanged. */
+  longPrompt?: { overTokens: PromptTier; inputPerMTok: number; outputPerMTok: number }
   /** Where this pair came from, shown nowhere but kept so the next editor can re-verify it. */
   source: string
 }
@@ -37,27 +22,72 @@ export type PublishedRate = {
 export const CACHE_READ_MULTIPLIER = 0.1
 /** Writing the 5-minute cache costs 1.25x the base input rate — the premium the savings must clear. */
 export const CACHE_WRITE_MULTIPLIER = 1.25
+/** Writing Anthropic's 1-hour cache, which Claude Code uses for main chats on a subscription, costs 2x. */
+export const CACHE_WRITE_1H_MULTIPLIER = 2
 
 /**
- * Haiku 5.5's published tier boundary: a prompt over this many tokens bills the whole request at
- * the `longPrompt` pair. The pricing page says "prompts over 100,000 tokens" and nothing finer, so
- * prompt size is read the way Anthropic's earlier long-context tier defined it: every input token
- * the request carried, cached or not.
+ * The published tier boundaries: a prompt over this many tokens bills the whole request at the
+ * `longPrompt` pair. Haiku 5.5 changes at 100,000 and OpenAI's GPT-5.4 and later at 272,000. Both
+ * providers count every input token the request carried, cached or not.
  */
-export const LONG_PROMPT_TOKENS = 100_000
+export const PROMPT_TIERS = [100_000, 272_000] as const
+export type PromptTier = (typeof PROMPT_TIERS)[number]
 
+/** The highest boundary a prompt is over, or 0. */
+export function promptTierOf(promptTokens: number): PromptTier | 0 {
+  return PROMPT_TIERS.findLast((tier) => promptTokens > tier) ?? 0
+}
+
+const OPENAI_STANDARD = 'developers.openai.com/api/docs/pricing (Standard, verified 2026-12-21)'
 const ANTHROPIC_LIST = 'platform.claude.com/docs/en/about-claude/pricing (verified 2026-10-07)'
+const ANTHROPIC_LIST_5_6 = 'platform.claude.com/docs/en/about-claude/pricing (verified 2026-12-21)'
+const ANTHROPIC_LIST_5_2 = 'platform.claude.com/docs/en/models/fable-5-2/overview (verified 2026-11-10)'
 
 /**
  * Keyed by the model FAMILY left after `normalizeModelId` strips the vendor prefix, the context-window
  * suffix, and the release datestamp. Add a row only with a citable published price.
  */
 const RATES: Record<string, PublishedRate> = {
+  // Over 272K prompt tokens OpenAI bills input and cache at 2x and output at 1.5x.
+  'gpt-6.3-astra': {
+    inputPerMTok: 8,
+    outputPerMTok: 40,
+    cacheReadMultiplier: 0.05,
+    longPrompt: { overTokens: 272_000, inputPerMTok: 16, outputPerMTok: 60 },
+    source: OPENAI_STANDARD,
+  },
+  'gpt-6.2-astra': {
+    inputPerMTok: 8,
+    outputPerMTok: 40,
+    cacheReadMultiplier: 0.05,
+    longPrompt: { overTokens: 272_000, inputPerMTok: 16, outputPerMTok: 60 },
+    source: OPENAI_STANDARD,
+  },
+  'gpt-6.2-sol': {
+    inputPerMTok: 2,
+    outputPerMTok: 10,
+    cacheReadMultiplier: 0.05,
+    longPrompt: { overTokens: 272_000, inputPerMTok: 4, outputPerMTok: 15 },
+    source: OPENAI_STANDARD,
+  },
+  'gpt-6.1-sol': {
+    inputPerMTok: 2,
+    outputPerMTok: 10,
+    cacheReadMultiplier: 0.05,
+    longPrompt: { overTokens: 272_000, inputPerMTok: 4, outputPerMTok: 15 },
+    source: OPENAI_STANDARD,
+  },
+  // Fable/Mythos 5.2 cut the list price to $8/$40 and keep the 0.025x cache read ($0.20/MTok).
+  'fable-5-2': { inputPerMTok: 8, outputPerMTok: 40, cacheReadMultiplier: 0.025, source: ANTHROPIC_LIST_5_2 },
+  'mythos-5-2': { inputPerMTok: 8, outputPerMTok: 40, cacheReadMultiplier: 0.025, source: ANTHROPIC_LIST_5_2 },
   // Fable/Mythos 5.1 (2026-09-01) publish a $0.25/MTok cache read — 0.025x, not the standard 0.1x.
   'fable-5-1': { inputPerMTok: 10, outputPerMTok: 50, cacheReadMultiplier: 0.025, source: ANTHROPIC_LIST },
   'mythos-5-1': { inputPerMTok: 10, outputPerMTok: 50, cacheReadMultiplier: 0.025, source: ANTHROPIC_LIST },
   'fable-5': { inputPerMTok: 10, outputPerMTok: 50, source: ANTHROPIC_LIST },
   'mythos-5': { inputPerMTok: 10, outputPerMTok: 50, source: ANTHROPIC_LIST },
+  // Opus/Sonnet 5.6 (2026-12-21) keep the 5.5 prices, 0.05x cache read included.
+  'opus-5-6': { inputPerMTok: 4, outputPerMTok: 20, cacheReadMultiplier: 0.05, source: ANTHROPIC_LIST_5_6 },
+  'sonnet-5-6': { inputPerMTok: 2, outputPerMTok: 10, cacheReadMultiplier: 0.05, source: ANTHROPIC_LIST_5_6 },
   // Opus 5.5 (2026-09-22) is the first Opus to undercut the $5/$25 line, and it publishes a
   // $0.20/MTok cache read — 0.05x, its own multiplier again.
   'opus-5-5': { inputPerMTok: 4, outputPerMTok: 20, cacheReadMultiplier: 0.05, source: ANTHROPIC_LIST },
@@ -76,7 +106,7 @@ const RATES: Record<string, PublishedRate> = {
   'haiku-5-5': {
     inputPerMTok: 0.1,
     outputPerMTok: 0.5,
-    longPrompt: { inputPerMTok: 0.5, outputPerMTok: 2.5 },
+    longPrompt: { overTokens: 100_000, inputPerMTok: 0.5, outputPerMTok: 2.5 },
     source: ANTHROPIC_LIST,
   },
   'haiku-4-5': { inputPerMTok: 1, outputPerMTok: 5, source: ANTHROPIC_LIST },
@@ -85,7 +115,7 @@ const RATES: Record<string, PublishedRate> = {
 /**
  * Engine model id → the family key used above. `claude-opus-5[1m]` → `opus-5`;
  * `claude-haiku-4-5-20251001` → `haiku-4-5`. The context-window suffix is dropped rather than treated
- * as a tier: the one model with a length tier (Haiku 5.5) keys it on the request's actual prompt size.
+ * as a tier: models with a length tier key it on the request's actual prompt size.
  */
 export function normalizeModelId(id: string): string {
   return id
@@ -93,7 +123,7 @@ export function normalizeModelId(id: string): string {
     .toLowerCase()
     .replace(/^claude-/, '')
     .replace(/\[\d+m\]$/, '')
-    .replace(/-\d{6,}$/, '')
+    .replace(/-(?:\d{6,}|\d{4}-\d{2}-\d{2})$/, '')
 }
 
 /** The published rate for a model id, or `null` when we have no citable price for it. */
@@ -106,7 +136,7 @@ export function rateForPrompt(
   rate: PublishedRate,
   promptTokens: number,
 ): { inputPerMTok: number; outputPerMTok: number } {
-  return rate.longPrompt && promptTokens > LONG_PROMPT_TOKENS ? rate.longPrompt : rate
+  return rate.longPrompt && promptTokens > rate.longPrompt.overTokens ? rate.longPrompt : rate
 }
 
 /**

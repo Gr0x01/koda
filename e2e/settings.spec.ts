@@ -42,7 +42,7 @@ test('text generation picker shares the provider hierarchy and persists model an
     await win.getByRole('option', { name: /^Claude/ }).click()
     await expect(writerMenu).toBeHidden()
     await expect(claudeMenu).toBeVisible()
-    await expect(win.getByRole('option', { name: /^Fable Recommended/ })).toBeVisible()
+    await expect(win.getByRole('option', { name: /^Opus Recommended/ })).toBeVisible()
     await testInfo.attach('text-generation-model-menu', {
       body: await win.screenshot(),
       contentType: 'image/png',

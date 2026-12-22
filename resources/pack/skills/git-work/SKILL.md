@@ -8,6 +8,9 @@ user-invocable: false
 
 Keep the task's changes isolated, recoverable, and attributable without sweeping up work that was already there.
 
+A Koda session's working directory identifies the checkout for its files. Project-wide records may
+live elsewhere. Use the checkout assigned to the session when inspecting changes or reporting a diff.
+
 ## Fit the work before editing
 
 1. Inspect the current branch, status, remotes, and worktrees. Read any project-specific repository map before branch, push, publish, or release work.

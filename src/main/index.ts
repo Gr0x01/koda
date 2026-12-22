@@ -33,7 +33,6 @@ import {
 } from './preview'
 import { stopAllLanForwards } from './lan-forward'
 import { stopAllStaticPreviewServers, stopStaticPreviewServersForWindow } from './static-preview-server'
-import { bootStartMiniApps, disposeMiniApps } from './mini-apps'
 import { voiceController } from './voice'
 import { resumePlaywrightIfEnabled } from './playwright'
 import { killTerminal, registerTerminalIpc } from './terminal'
@@ -552,10 +551,6 @@ app.whenReady().then(async () => {
   // when the capability is off or already installed. Fail-soft (never throws).
   resumePlaywrightIfEnabled()
 
-  // Restart the mini apps that were running at last quit ("restart when Koda relaunches"). No-op with
-  // the mini-apps flag off; fire-and-forget per app — a failure just leaves it stopped (app_status).
-  bootStartMiniApps()
-
   // Boot-time engine check — fail soft (surface it, don't crash the shell).
   // resourcesPath only means our bundled engine when packaged; in dev it's Electron's own.
   try {
@@ -595,10 +590,8 @@ app.on('before-quit', (event) => {
   closeAllNeuralViews()
   stopScratchRetentionSweep?.()
   stopScratchRetentionSweep = null
-  // Flush the renderers' pending saves in parallel with engine + mini-app teardown — all bounded.
-  // Mini apps get SIGTERM → short-grace SIGKILL (a port held by a half-dead child would break the
-  // next launch's boot-restart); their desired-running state survives, so they come back next launch.
-  Promise.allSettled([flushRendererState(), disposeEngineSessions(), disposeMiniApps()]).then(() => {
+  // Flush the renderers' pending saves in parallel with engine teardown — all bounded.
+  Promise.allSettled([flushRendererState(), disposeEngineSessions()]).then(() => {
     clearTimeout(backstop)
     app.exit(0)
   })

@@ -230,6 +230,53 @@ describe('auto-follow adds and selects tabs', () => {
   })
 })
 
+describe('a live preview is what an agent edit brings forward', () => {
+  const preview = () => activeEditor(useWorkspace.getState()).surfaces.find((s) => s.kind === 'preview')
+
+  it('fronts the running result over the diff, which still joins the strip', () => {
+    const s = useWorkspace.getState()
+    s.openPreview('http://localhost:5173')
+    s.openFile('/p/notes.ts') // the user looked elsewhere, which releases the preview's soft hold
+
+    s.showEditDiff('/p/src/app.ts', SESSION)
+
+    expect(selected()).toBe(PREVIEW_SURFACE_ID)
+    expect(tabs()).toContain('/p/src/app.ts')
+  })
+
+  it('treats a page edit as an edit, not a handoff: the pin, the hide, and the row stay put', () => {
+    const s = useWorkspace.getState()
+    useWorkspace.setState((st) => ({
+      editors: {
+        ...st.editors,
+        'sess-background': { ...activeEditor(st), surfaces: [], activeSurfaceId: null, pinned: true, stageShown: false },
+      },
+    }))
+
+    s.openPreview('koda-preview://tok/mock.html', { respectPin: true, sessionId: 'sess-background', followEdit: true })
+
+    const bg = useWorkspace.getState().editors['sess-background']
+    expect(bg.pinned).toBe(true)
+    expect(bg.stageShown).toBe(false)
+    expect(bg.activeSurfaceId).toBeNull()
+    expect(bg.surfaces.some((x) => x.kind === 'preview')).toBe(true)
+    expect(useWorkspace.getState().sessions['sess-background'].attention).toBeFalsy()
+  })
+
+  it('reloads a static page when its script or art changes, and leaves a dev server to its own reload', () => {
+    const s = useWorkspace.getState()
+    s.openPreview('koda-preview://tok/game/page.html')
+    const before = preview()!.rev
+    s.showEditDiff('/p/game/sprite.js', SESSION)
+    expect(preview()!.rev).toBe(before + 1)
+
+    s.openPreview('http://localhost:5173')
+    const devBefore = preview()!.rev
+    s.showEditDiff('/p/src/app.ts', SESSION)
+    expect(preview()!.rev).toBe(devBefore)
+  })
+})
+
 describe('the preview reads as live only while something is serving it', () => {
   const preview = () => activeEditor(useWorkspace.getState()).surfaces.find((s) => s.kind === 'preview')
 

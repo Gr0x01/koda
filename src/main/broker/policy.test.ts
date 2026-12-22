@@ -154,6 +154,16 @@ describe('protectedTarget self-protection tier (forced ask, even in Auto)', () =
     )
   })
 
+  it("the app-bundle rule matches Koda's bundle, not any app named later in the command", () => {
+    expect(bash('cd /tmp/koda-duo-shell; P=$(pgrep -f DeviceHub.app/Contents/MacOS | head -1)')).toBeNull()
+    expect(bash('cd /tmp/koda-scratch && open -a "Device Hub.app"')).toBeNull()
+    expect(bash('xcrun simctl install booted KodaDuoShell.app')).toBeNull()
+    expect(bash('rm -rf "/Applications/Koda Dev.app"')?.what).toBe("Koda's app bundle")
+    expect(bash('rm -rf /Applications/Koda\\ Dev.app')?.what).toBe("Koda's app bundle")
+    expect(bash('rm -rf "/Applications/Koda 2.app"')?.what).toBe("Koda's app bundle") // Finder's duplicate name
+    expect(bash('cd /tmp/koda-scratch; rm -rf /Applications/Koda.app')?.what).toBe("Koda's app bundle")
+  })
+
   it('read-shaped Bash on guardrails/settings stays frictionless; write shapes ask', () => {
     // Mentions in greps/cats are daily dogfood in the koda repo — only write shapes surface.
     expect(bash('grep -rn "koda-settings.json" src/')).toBeNull()

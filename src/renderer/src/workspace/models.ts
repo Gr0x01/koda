@@ -81,8 +81,8 @@ export const QUICK_ALIASES: {
   description: string
   recommended?: boolean
 }[] = [
-  { id: 'fable', label: 'Fable', description: 'For your toughest challenges', recommended: true },
-  { id: 'opus', label: 'Opus', description: 'For complex work' },
+  { id: 'fable', label: 'Fable', description: 'For your toughest challenges' },
+  { id: 'opus', label: 'Opus', description: 'For complex work', recommended: true },
   { id: 'sonnet', label: 'Sonnet', description: 'Efficient for everyday tasks' },
   { id: 'haiku', label: 'Haiku', description: 'Fastest for quick answers' },
 ]

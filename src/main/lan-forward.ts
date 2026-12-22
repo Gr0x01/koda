@@ -25,11 +25,40 @@ interface LanForwardActivationPermit {
 
 interface Forward {
   server: net.Server
+  lifetime: AbortSignal
+  detach(): void
   devPort: number
   port: number
   /** Live spliced socket pairs, so stop can drop them at once — server.close() only stops accepting, and a
    *  long-lived connection (a Vite HMR WebSocket rides this forwarder) would otherwise linger past teardown. */
   conns: Set<net.Socket>
+}
+
+// Builds an unbound TCP server. Both callers own the activation permit, bind address and teardown.
+export function createLoopbackForward(
+  host: '127.0.0.1' | '::1',
+  devPort: number,
+  conns: Set<net.Socket>,
+): net.Server {
+  return net.createServer((client) => {
+    // Dial the dev server; splice the two sockets both ways. destroy-on-error keeps a flaky page from
+    // leaking half-open sockets. The dev server only listens on loopback, so this never leaves the Mac.
+    const upstream = net.connect(devPort, host)
+    conns.add(client)
+    conns.add(upstream)
+    const kill = (): void => {
+      conns.delete(client)
+      conns.delete(upstream)
+      client.destroy()
+      upstream.destroy()
+    }
+    client.on('close', kill)
+    upstream.on('close', kill)
+    client.on('error', kill)
+    upstream.on('error', kill)
+    client.pipe(upstream)
+    upstream.pipe(client)
+  })
 }
 
 /** One forwarder per session (v1: a single phone watching a single session, but keyed for correctness). */
@@ -47,10 +76,13 @@ export function ensureLanForward(
   // Required, deliberately: this binds 0.0.0.0. A default permit would let the next caller open that
   // listener without passing the activation gate, and no grep would ever find the omission.
   permit: LanForwardActivationPermit,
+  lifetime: AbortSignal,
 ): Promise<number> {
-  if (!permit.valid()) return Promise.reject(new Error('lan-forward: remote access activation is blocked'))
+  if (!permit.valid() || lifetime.aborted) {
+    return Promise.reject(new Error('lan-forward: remote access activation is blocked'))
+  }
   const existing = forwards.get(sessionId)
-  if (existing && existing.devPort === devPort) return Promise.resolve(existing.port)
+  if (existing && existing.devPort === devPort && existing.lifetime === lifetime) return Promise.resolve(existing.port)
   if (existing) stopLanForward(sessionId)
   const generation = (forwardGenerations.get(sessionId) ?? 0) + 1
   forwardGenerations.set(sessionId, generation)
@@ -58,25 +90,7 @@ export function ensureLanForward(
 
   const conns = new Set<net.Socket>()
   return new Promise((resolve, reject) => {
-    const server = net.createServer((client) => {
-      // Dial the dev server; splice the two sockets both ways. destroy-on-error keeps a flaky page from
-      // leaking half-open sockets. The dev server only listens on loopback, so this never leaves the Mac.
-      const upstream = net.connect(devPort, '127.0.0.1')
-      conns.add(client)
-      conns.add(upstream)
-      const kill = (): void => {
-        conns.delete(client)
-        conns.delete(upstream)
-        client.destroy()
-        upstream.destroy()
-      }
-      client.on('close', kill)
-      upstream.on('close', kill)
-      client.on('error', kill)
-      upstream.on('error', kill)
-      client.pipe(upstream)
-      upstream.pipe(client)
-    })
+    const server = createLoopbackForward('127.0.0.1', devPort, conns)
     server.once('error', reject)
     // Ephemeral port on all interfaces so the phone can reach it on the Mac's LAN IP.
     server.listen(0, '0.0.0.0', () => {
@@ -86,12 +100,26 @@ export function ensureLanForward(
         server.close()
         return reject(new Error('lan-forward: no bound address'))
       }
-      if (!permit.valid() || lifecycleEpoch !== epoch || forwardGenerations.get(sessionId) !== generation) {
+      if (
+        !permit.valid() ||
+        lifetime.aborted ||
+        lifecycleEpoch !== epoch ||
+        forwardGenerations.get(sessionId) !== generation
+      ) {
         server.close()
         for (const socket of conns) socket.destroy()
         return reject(new Error('lan-forward: activation was cancelled'))
       }
-      forwards.set(sessionId, { server, devPort, port: addr.port, conns })
+      const stop = (): void => stopLanForward(sessionId)
+      lifetime.addEventListener('abort', stop, { once: true })
+      forwards.set(sessionId, {
+        server,
+        devPort,
+        port: addr.port,
+        conns,
+        lifetime,
+        detach: () => lifetime.removeEventListener('abort', stop),
+      })
       log.info('lan-forward', 'started', { sessionId, devPort, port: addr.port })
       resolve(addr.port)
     })
@@ -104,6 +132,7 @@ export function stopLanForward(sessionId: string): void {
   const f = forwards.get(sessionId)
   if (!f) return
   forwards.delete(sessionId)
+  f.detach()
   f.server.close()
   for (const s of f.conns) s.destroy() // drop live pairs (e.g. an HMR WebSocket); close() only stops accepting
   log.info('lan-forward', 'stopped', { sessionId })

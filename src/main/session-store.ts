@@ -1,3 +1,4 @@
+import { LegacyWorkspaceTableSchema, applyLegacyWorkspaceTable, legacyWorkspaceTable } from './workspace/legacy-table'
 /**
  * Per-project session persistence — open sessions survive an app restart, scoped to their project
  * (one project per window). Each project gets its own JSON file in userData, keyed by a hash of its
@@ -42,7 +43,7 @@ import {
 } from '@shared/ipc'
 import { engineCapabilities, isEngineId } from '@shared/engine-capabilities'
 import { compactTranscriptToolOutput } from '@shared/tool-output'
-import { writeFileAtomic } from './atomic-write'
+import { writeFileAtomic as writeFileAtomicRaw } from './atomic-write'
 import { loadArchiveRetentionDays } from './settings'
 import { log } from './logger'
 import {
@@ -85,7 +86,10 @@ export interface StoreReadReport {
 }
 
 /** The on-disk per-project shape = the renderer's blob + the project it belongs to (main-stamped). */
-const StoredProjectSchema = PersistedSessionsSchema.extend({ projectPath: z.string() })
+const StoredProjectSchema = PersistedSessionsSchema.extend({
+  projectPath: z.string(),
+  workspaceTable: LegacyWorkspaceTableSchema.optional(),
+})
 type StoredProject = z.infer<typeof StoredProjectSchema>
 
 /** The READ-time shape of a stored project file — same as `StoredProjectSchema` except `sessions` is
@@ -97,6 +101,18 @@ const StoredProjectReadSchema = StoredProjectSchema.extend({ sessions: z.array(z
 /** Version 2 is read only for the one-way v3 migration. Keeping it separate from the shared write
  * schema is what makes a downgrade safe: an older build sees v3 as unknown and refuses to rewrite it. */
 const StoredProjectV2ReadSchema = StoredProjectReadSchema.extend({ version: z.literal(2) })
+
+// Every store write funnels through here so the read-only project-store memo below can never serve a
+// value older than an in-process write, even when the new file lands in the same mtime tick with the
+// same size. Cleared both sides of the write: a read that interleaves cannot re-seed the old bytes.
+function writeFileAtomic(path: string, data: string, opts?: { mode?: number }): void {
+  projectStoreMemo.clear()
+  try {
+    writeFileAtomicRaw(path, data, opts)
+  } finally {
+    projectStoreMemo.clear()
+  }
+}
 
 /** Stable per-project filename: hash the project path so no path chars / length leak into the name. */
 function projectStorePath(projectPath: string): string {
@@ -197,7 +213,7 @@ export function loadArchivedMeta(projectPath: string, report?: StoreReadReport):
  * uses this view so an expired row can remove its stale hot twin first, and so the later user-reported
  * load still sees malformed rows rather than an already-shortened file. A valid legacy v1 blob still
  * performs its lossless split migration here so its inline transcript qualifies as a durable body. */
-function loadArchivedMetaBeforeMaintenance(projectPath: string): ArchivedSessionMeta[] {
+export function loadArchivedMetaBeforeMaintenance(projectPath: string): ArchivedSessionMeta[] {
   return loadArchivedMetaInternal(projectPath, undefined, false)
 }
 
@@ -650,6 +666,13 @@ export function loadProjectSessions(projectPath: string, report?: StoreReadRepor
     text,
     report,
   )
+  if (stored.data.workspaceTable) {
+    try {
+      applyLegacyWorkspaceTable(stored.data.workspaceTable, sessions)
+    } catch (error) {
+      throw new StoreReadError(error instanceof Error ? error.message : String(error), keepCorrupt(path, text))
+    }
+  }
   const data = { ...stored.data, version: 3 as const, sessions }
   // One-shot migration to the cold archive store: a pre-split store carries `archived` inline — move
   // them out (split to body + metadata) and rewrite the hot file without (shrinking it by whatever the
@@ -688,6 +711,47 @@ export function loadProjectSessions(projectPath: string, report?: StoreReadRepor
   }
   // The renderer doesn't need projectPath back — PersistedSessionsSchema strips it.
   return reconcileArchivedHotRows(projectPath, PersistedSessionsSchema.parse(data), report)
+}
+
+type FileStamp = string
+interface MemoEntry {
+  stamp: FileStamp
+  value: PersistedSessions | null
+}
+// One entry per project the app has opened, so unbounded growth is not a concern in practice; the cap
+// is only a backstop.
+const projectStoreMemo = new Map<string, MemoEntry>()
+const PROJECT_STORE_MEMO_CAP = 64
+
+function fileStamp(path: string): string {
+  try {
+    const st = statSync(path)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return 'absent'
+  }
+}
+
+/** `loadProjectSessions` for READ-ONLY callers on a hot path (the phone's 3s launcher poll). Each store
+ *  file holds every session's rendered items, so re-reading and Zod-validating it per live session per
+ *  poll blocked the main process for hundreds of ms. The parsed result is reused while the hot file and
+ *  the archive index (which reconcile can fold into the result) keep the same mtime+size; any write made
+ *  through this module clears the memo outright, so an in-process save is never served stale.
+ *
+ *  The returned object is SHARED. Callers must not mutate it; a caller that edits and saves the store
+ *  uses `loadProjectSessions`, which always returns a fresh copy. Throws exactly as
+ *  `loadProjectSessions` does, and a throw is never memoized. */
+export function loadProjectSessionsShared(projectPath: string): Readonly<PersistedSessions> | null {
+  const stamp = `${fileStamp(projectStorePath(projectPath))}|${fileStamp(archiveIndexPath(projectPath))}`
+  const hit = projectStoreMemo.get(projectPath)
+  if (hit && hit.stamp === stamp) return hit.value
+  projectStoreMemo.delete(projectPath)
+  const value = loadProjectSessions(projectPath)
+  // A load can itself migrate (rewrite) the file, which cleared the memo and changed the stamp; the
+  // stamp taken before the read then simply misses once on the next call and re-seeds.
+  if (projectStoreMemo.size >= PROJECT_STORE_MEMO_CAP) projectStoreMemo.clear()
+  projectStoreMemo.set(projectPath, { stamp, value })
+  return value
 }
 
 /**
@@ -764,23 +828,28 @@ export function readPersistedSession(
 ): PersistedSessions['sessions'][number] | null {
   try {
     const file = projectStorePath(projectPath)
-    // mtime-keyed parse cache: a heavy store is tens of MB (~200-300ms to parse) and repeat phone opens
-    // re-read it. The file is rewritten atomically (temp + rename), so mtime is a sound freshness key.
-    // One entry per project; the parsed object is shared, so callers must not mutate it.
-    const mtimeMs = statSync(file).mtimeMs
-    const hit = parsedStoreCache.get(file)
-    const raw =
-      hit && hit.mtimeMs === mtimeMs
-        ? hit.raw
-        : (JSON.parse(readFileSync(file, 'utf8')) as { sessions?: PersistedSessions['sessions'] })
-    if (!hit || hit.mtimeMs !== mtimeMs) parsedStoreCache.set(file, { mtimeMs, raw })
-    const found = raw.sessions?.find((s) => s.id === sessionId) ?? null
+    const raw = cachedProjectStore(file)
+    const found = raw.sessions?.find(s => s.id === sessionId)
     return found ? (withResumeCursorFallback(found) as PersistedSessions['sessions'][number]) : null
   } catch {
     return null
   }
 }
-const parsedStoreCache = new Map<string, { mtimeMs: number; raw: { sessions?: PersistedSessions['sessions'] } }>()
+type LeanProject = { sessions?: PersistedSessions['sessions']; workspaceTable?: unknown }
+const parsedStoreCache = new Map<string, { mtimeMs: number; raw: LeanProject }>()
+
+/** Bind once per atomic file snapshot, shared by single-session and Library reads. */
+function cachedProjectStore(file: string): LeanProject {
+  const mtimeMs = statSync(file).mtimeMs
+  const hit = parsedStoreCache.get(file)
+  if (hit?.mtimeMs === mtimeMs) return hit.raw
+  const raw = JSON.parse(readFileSync(file, 'utf8')) as LeanProject
+  if (raw.workspaceTable !== undefined && Array.isArray(raw.sessions)) {
+    applyLegacyWorkspaceTable(LegacyWorkspaceTableSchema.parse(raw.workspaceTable), raw.sessions)
+  }
+  parsedStoreCache.set(file, { mtimeMs, raw })
+  return raw
+}
 
 /**
  * Every LIVE conversation in a project's hot store, read the lean way — the sibling of
@@ -803,13 +872,7 @@ export function listHotSessions(projectPath: string): {
   try {
     const file = projectStorePath(projectPath)
     if (!existsSync(file)) return { sessions: [], truncated: false }
-    const mtimeMs = statSync(file).mtimeMs
-    const hit = parsedStoreCache.get(file)
-    const raw =
-      hit && hit.mtimeMs === mtimeMs
-        ? hit.raw
-        : (JSON.parse(readFileSync(file, 'utf8')) as { sessions?: PersistedSessions['sessions'] })
-    if (!hit || hit.mtimeMs !== mtimeMs) parsedStoreCache.set(file, { mtimeMs, raw })
+    const raw = cachedProjectStore(file)
     return Array.isArray(raw.sessions)
       ? { sessions: raw.sessions, truncated: false }
       : { sessions: [], truncated: true }
@@ -828,6 +891,7 @@ export function saveProjectSessions(projectPath: string, data: PersistedSessions
       ...data,
       archived: undefined,
       projectPath,
+      workspaceTable: legacyWorkspaceTable(projectPath, data.sessions),
       // Renderer saves are already compact before IPC. Repeat the shared boundary here for phone,
       // replay and migration paths that write main-side without ever visiting the renderer.
       sessions: data.sessions.map((session) => ({
@@ -984,10 +1048,28 @@ export function claudeConversationMtime(cwd: string, sessionId: string): number 
 
 /** Candidate jsonl paths for a conversation — the cwd it was spawned with may be the realpath, so
  *  accept either slug form. */
-function claudeConversationPaths(cwd: string, sessionId: string): string[] {
-  return [cwd, realpathOr(cwd)].map((dir) =>
+export function claudeConversationPaths(cwd: string, sessionId: string): string[] {
+  return [cwd, cachedRealpath(cwd)].map((dir) =>
     join(homedir(), '.claude', 'projects', dir.replace(/[^a-zA-Z0-9]/g, '-'), `${sessionId}.jsonl`),
   )
+}
+
+// The history pass resolves this for every stored session on every phone poll, and realpath is the
+// costly part (one lstat per path component). Only the resolution is cached, never existence or mtime,
+// so recency ordering stays exact; a retargeted symlink lags at most the TTL, and the raw-cwd form is
+// always tried first anyway.
+const REALPATH_TTL_MS = 60_000
+const REALPATH_CAP = 512
+const realpathMemo = new Map<string, { at: number; real: string }>()
+
+function cachedRealpath(p: string): string {
+  const now = Date.now()
+  const hit = realpathMemo.get(p)
+  if (hit && now - hit.at < REALPATH_TTL_MS) return hit.real
+  const real = realpathOr(p)
+  if (realpathMemo.size >= REALPATH_CAP) realpathMemo.clear()
+  realpathMemo.set(p, { at: now, real })
+  return real
 }
 
 function realpathOr(p: string): string {
@@ -1108,6 +1190,7 @@ export function pruneGhostSessions(): void {
       if (!existsSync(path)) continue
       const stored = StoredProjectSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')))
       if (!stored.success) continue
+      if (stored.data.workspaceTable) applyLegacyWorkspaceTable(stored.data.workspaceTable, stored.data.sessions)
       const kept = stored.data.sessions.filter(
         (s) =>
           s.items.length > 0 ||
@@ -1121,7 +1204,9 @@ export function pruneGhostSessions(): void {
       )
       if (kept.length === stored.data.sessions.length) continue
       const activeId = kept.some((s) => s.id === stored.data.activeId) ? stored.data.activeId : null
-      writeFileAtomic(path, JSON.stringify({ ...stored.data, sessions: kept, activeId }, null, 2))
+      const next = { ...stored.data, sessions: kept, activeId }
+      if (next.workspaceTable) next.workspaceTable = legacyWorkspaceTable(projectPath, kept)
+      writeFileAtomic(path, JSON.stringify(next, null, 2))
       log.info('session-store', `pruned ${stored.data.sessions.length - kept.length} ghost session(s)`, { projectPath })
     } catch (err) {
       log.warn('session-store', 'ghost prune failed for a project (skipped)', err instanceof Error ? err.message : err)

@@ -43,17 +43,6 @@ export const CODEX_PACK_SKILLS = [
   'review-architecture',
 ] as const
 
-/**
- * Built-but-not-shipped skills — they live in the separate `pack-staging` plugin (resolveStagingPack),
- * NOT the main pack, and reach an engine only when the mini-apps dogfood flag is on (loadMiniAppsEnabled):
- * Claude via a second `--plugin-dir` at the staging pack; Codex keeps an immutable private catalog and
- * disables these paths natively for every flag-off app-server spawn. Keeping them physically out of the
- * main pack keeps Claude's normal release path clean, while per-process Codex enablement avoids rewriting
- * one shared plugin cache under concurrent sessions. When mini-apps ships, graduate the skill back into
- * the main pack + CODEX_PACK_SKILLS and drop it here. See mini-apps-plan.md.
- */
-export const GATED_PACK_SKILLS = ['create-mini-app', 'app-data'] as const
-
 /** The shared playbook that is usable only when Koda wires Playwright for the session. */
 export const BROWSER_VERIFY_SKILL = 'browser-verify'
 
@@ -61,13 +50,12 @@ export const BROWSER_VERIFY_SKILL = 'browser-verify'
  * Runtime attestation answers whether it loaded; this answers only expected vs deliberately disabled. */
 export function kodaPlaybooksExpected(
   cwd: string,
-  opts: { includeBrowser?: boolean; includeGated?: boolean } = {},
+  opts: { includeBrowser?: boolean } = {},
 ): boolean {
   const disabled = readDisabledSet(cwd)
   const names: readonly string[] = [
     ...CODEX_PACK_SKILLS,
     ...(opts.includeBrowser ? [BROWSER_VERIFY_SKILL] : []),
-    ...(opts.includeGated ? GATED_PACK_SKILLS : []),
   ]
   return names.some((name) => !disabled.has(skillKey(name)))
 }
@@ -78,7 +66,7 @@ export function kodaPlaybooksExpected(
 export const DEEP_REVIEW_PLUGIN_NAME = 'deep-review'
 
 /** Bump when same-app-version dogfood must rematerialize the Codex plugin after pack wiring changes. */
-export const CODEX_PACK_REVISION = 41
+export const CODEX_PACK_REVISION = 42
 
 export function codexPackMarker(appVersion: string, deepReviewVersion: string | null): string {
   const deepReviewRevision = deepReviewVersion ? encodeURIComponent(deepReviewVersion) : 'none'
@@ -101,11 +89,6 @@ export interface PackRule {
    * exist. Omitted ⇒ always applies. Keeps broker-only tool-steering out of standalone/dev sessions
    * (no broker = no preview/ensure-tool tools to point at). Author tool names the Claude way
    * (`mcp__<server>__<tool>`); both engines expose Koda's MCP tools under that name.
-   * `'mini-app'` = this project has a registered mini app (and the faces feature is on), so the
-   * summon-pill rule applies — without it the rule would describe chrome that doesn't exist.
-   * `'mini-apps-wired'` = the mini-apps dogfood flag is on, so the staging create-mini-app skill is
-   * loaded — gates the routing rule that hands app-shaped asks to that skill (naming an absent skill
-   * would dangle). Distinct from `'mini-app'`: wired = the feature exists, mini-app = THIS project has one.
    * `'critique-on'` = the review preference is enabled (Settings → General → Finishing work), so the
    * compact route to `review-work` assembles. Turning the preference off removes the instruction;
    * there is no contradictory stand-down prose.
@@ -119,8 +102,6 @@ export interface PackRule {
    */
   requires?:
     | 'broker'
-    | 'mini-app'
-    | 'mini-apps-wired'
     | 'critique-on'
     | 'orchestrator-session'
     | 'claude-delegation'
@@ -172,22 +153,6 @@ export function resolvePack(opts: { resourcesPath?: string } = {}): PackLocation
     if (existsSync(join(dir, '.claude-plugin', 'plugin.json'))) {
       return { dir }
     }
-  }
-  return null
-}
-
-/**
- * Resolve the staging pack (GATED_PACK_SKILLS) the same way as resolvePack — packaged Resources first,
- * then the in-repo copy. Its skills only reach an engine when the caller has decided the mini-apps flag
- * is on (loadMiniAppsEnabled); this just locates the dir. Returns null when absent (stripped build /
- * once the pieces have graduated into the main pack and staging is empty).
- */
-export function resolveStagingPack(opts: { resourcesPath?: string } = {}): PackLocation | null {
-  const candidates: string[] = []
-  if (opts.resourcesPath) candidates.push(join(opts.resourcesPath, 'pack-staging'))
-  candidates.push(join(process.cwd(), 'resources', 'pack-staging'))
-  for (const dir of candidates) {
-    if (existsSync(join(dir, '.claude-plugin', 'plugin.json'))) return { dir }
   }
   return null
 }
@@ -291,8 +256,6 @@ export function assemblePackRules(
   disabled: Set<string>,
   opts: {
     brokerWired?: boolean
-    miniAppProject?: boolean
-    miniAppsWired?: boolean
     critiqueOn?: boolean
     orchestratorSession?: boolean
     engine?: EngineId
@@ -300,8 +263,6 @@ export function assemblePackRules(
 ): string {
   const wired: Record<string, boolean> = {
     broker: !!opts.brokerWired,
-    'mini-app': !!opts.miniAppProject,
-    'mini-apps-wired': !!opts.miniAppsWired,
     'critique-on': opts.critiqueOn === true,
     'orchestrator-session': !!opts.orchestratorSession,
     // Delegation guidance follows how this engine actually launches children, not its name: Claude's
@@ -434,10 +395,6 @@ export function assembleGuardrailText(opts: {
   cwd: string
   resourcesPath?: string
   brokerWired: boolean
-  /** This project owns a registered mini app (faces on) — assembles the summon-pill rule. */
-  miniAppProject?: boolean
-  /** The mini-apps dogfood flag is on (staging create-mini-app skill loaded) — assembles the app-ask routing rule. */
-  miniAppsWired?: boolean
   /** The user explicitly enabled the optional fresh-review route. */
   critiqueOn?: boolean
   /** This install starts sessions as parent orchestrators — adds the compact fan-out route. */
@@ -454,8 +411,6 @@ export function assembleGuardrailText(opts: {
   const rulesText = packRules
     ? assemblePackRules(packRules, disabled, {
         brokerWired: opts.brokerWired,
-        miniAppProject: opts.miniAppProject,
-        miniAppsWired: opts.miniAppsWired,
         critiqueOn: opts.critiqueOn,
         orchestratorSession: opts.orchestratorSession,
         engine: opts.engine,

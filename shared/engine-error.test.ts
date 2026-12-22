@@ -1,6 +1,35 @@
 import { describe, expect, it } from 'vitest'
 import { friendlyEngineError } from './engine-error'
 
+describe('an Anthropic API key without workspace scope', () => {
+  it('directs the user to replace the key instead of retrying or adding credits', () => {
+    expect(friendlyEngineError(
+      'API Error: 400 This API key is not scoped to a workspace, so this request must include the anthropic-workspace-id header with the ID of the workspace to use.',
+      false,
+    )).toMatchObject({
+      tone: 'billing',
+      title: 'Your API key needs a workspace',
+      retryable: false,
+      action: 'settings',
+    })
+  })
+})
+
+describe('an exhausted API spending limit', () => {
+  it('explains the spending cap rather than suggesting a transient retry', () => {
+    const copy = friendlyEngineError(
+      'API Error: 400 You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.',
+      false,
+    )
+    expect(copy).toMatchObject({
+      tone: 'billing',
+      title: 'Your API spending limit was reached',
+      retryable: false,
+      action: 'settings',
+    })
+  })
+})
+
 describe('a model the engine refused', () => {
   const REFUSAL =
     "There's an issue with the selected model (claude-opus-5.5). It may not exist or you may not have access to it. Run --model to pick a different model."

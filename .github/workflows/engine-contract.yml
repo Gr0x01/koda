@@ -28,6 +28,11 @@ on:
     - cron: '0 6 * * *'
   workflow_dispatch:
     inputs:
+      engine:
+        description: 'Engine to retest'
+        type: choice
+        options: [both, claude, codex]
+        default: both
       version:
         description: 'Claude engine version to test (blank = upstream latest). Always re-tests.'
         required: false
@@ -38,6 +43,7 @@ permissions:
 
 jobs:
   engine-contract:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.engine != 'codex' }}
     runs-on: ubuntu-latest
     env:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -135,7 +141,7 @@ jobs:
 
   codex-contract:
     needs: engine-contract
-    if: ${{ always() }}
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.engine != 'claude') }}
     runs-on: ubuntu-latest
     env:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -194,13 +200,14 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .engine-contract-pass
-          key: engine-contract-codex-${{ steps.v.outputs.target }}
+          key: engine-contract-codex-tool-read-resume-v1-${{ steps.v.outputs.target }}
           lookup-only: true
 
       - name: Download + extract candidate binary
         if: steps.v.outputs.go == 'true' && steps.seen.outputs.cache-hit != 'true'
         env:
           TARGET: ${{ steps.v.outputs.target }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/fetch-candidate-codex.mjs --version "$TARGET" --triple x86_64-unknown-linux-musl --out /tmp/candidate-codex
 
       - name: Codex contract smoke test
@@ -217,7 +224,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .engine-contract-pass
-          key: engine-contract-codex-${{ steps.v.outputs.target }}
+          key: engine-contract-codex-tool-read-resume-v1-${{ steps.v.outputs.target }}
 
       - name: Open failure issue (regressed)
         if: failure() && steps.v.outputs.attempted == 'true'

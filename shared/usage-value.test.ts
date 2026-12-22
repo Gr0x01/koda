@@ -185,6 +185,18 @@ describe('published rates', () => {
     expect(standard).toBeCloseTo(9, 10)
   })
 
+  it('prices Fable 5.2 below Fable 5.1, keeping the 0.025x cache-read rate', () => {
+    expect(publishedRate('claude-fable-5-2')?.inputPerMTok).toBe(8)
+    expect(publishedRate('claude-fable-5-2')?.outputPerMTok).toBe(40)
+    expect(publishedRate('claude-mythos-5-2')).toEqual(publishedRate('claude-fable-5-2'))
+    // 1M cache reads at $8/MTok input at 0.025x saves $7.80.
+    const saved = cacheSavingsUsd('claude-fable-5-2', {
+      cacheReadTokens: 1_000_000,
+      cacheCreationTokens: 0,
+    })
+    expect(saved).toBeCloseTo(7.8, 10)
+  })
+
   it('prices Opus 5.5 below Opus 5, with its own 0.05x cache-read rate', () => {
     expect(publishedRate('claude-opus-5-5')?.inputPerMTok).toBe(4)
     expect(publishedRate('claude-opus-5-5')?.outputPerMTok).toBe(20)
@@ -196,5 +208,13 @@ describe('published rates', () => {
       cacheCreationTokens: 0,
     })
     expect(saved).toBeCloseTo(3.8, 10)
+  })
+
+  it('prices Opus and Sonnet 5.6 at the 5.5 rates, 0.05x cache reads included', () => {
+    const reads = { cacheReadTokens: 1_000_000, cacheCreationTokens: 0 }
+    expect(publishedRate('claude-opus-5-6[1m]')).toMatchObject({ inputPerMTok: 4, outputPerMTok: 20 })
+    expect(publishedRate('claude-sonnet-5-6')).toMatchObject({ inputPerMTok: 2, outputPerMTok: 10 })
+    expect(cacheSavingsUsd('claude-opus-5-6', reads)).toBeCloseTo(3.8, 10)
+    expect(cacheSavingsUsd('claude-sonnet-5-6', reads)).toBeCloseTo(1.9, 10)
   })
 })

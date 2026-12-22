@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   windowLabel,
+  type ApiSpend,
+  type ApiUsageSnapshot,
   type AppInfo,
   type BackupKept,
   type EngineId,
@@ -297,9 +299,7 @@ export function StatusBar() {
           always reachable regardless of the sidebar's collapse/resize state. */}
       <FooterActions />
 
-      {/* Billing stays dead-center (the limits gauge). Absolute so the left/right widths never shift it.
-          Provider health rides the per-engine chips inside RateLimitStatus; the standalone pill only
-          appears in API-billing mode, where there are no usage chips to fold it into. */}
+      {/* Center billing independently of the left and right controls. */}
       <div className="absolute left-1/2 flex -translate-x-1/2 items-center gap-4 font-mono">
         <BillingStatus />
       </div>
@@ -427,28 +427,18 @@ function FooterButton({ label, onClick, children }: { label: string; onClick: ()
   )
 }
 
-// ── Provider health pill (API-billing mode only) ───────────────────────────────────
-// The subscription case folds provider health into the per-engine usage chips (EngineWindows). API mode
-// has no such chips, so health gets this compact fallback. Quiet by default: renders only while a
-// feed-CONFIRMED incident is watched; the word matches the reported severity (never "outage" for a slowdown).
-function ProviderOutagePill() {
-  const providerDown = useWorkspace((s) => s.providerDown)
-  const engines = Object.keys(providerDown)
-  if (engines.length === 0) return null
+function ApiProviderHealth({ engineId }: { engineId: EngineId }) {
+  const health = useWorkspace((s) => s.providerDown[engineId])
+  if (!health) return null
   return (
-    <>
-      {engines.map((id) => (
-        <button
-          key={id}
-          onClick={() => openStatusPage(id)}
-          className="flex select-none items-center gap-1.5 text-amber-500 transition-colors hover:text-amber-400"
-          title={healthTooltip(providerDown[id])}
-        >
-          <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden />
-          {engineShort(id)} · {kindWord(providerDown[id]?.kind)}
-        </button>
-      ))}
-    </>
+    <button
+      onClick={() => openStatusPage(engineId)}
+      className="flex select-none items-center gap-1.5 text-amber-500 transition-colors hover:text-amber-400"
+      title={healthTooltip(health)}
+    >
+      <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden />
+      {engineShort(engineId)} · {kindWord(health.kind)}
+    </button>
   )
 }
 
@@ -514,42 +504,42 @@ function MemoryTidyPill() {
   )
 }
 
-// ── Billing status (center of the status bar) ────────────────────────────────────
-// Subscription billing → the plan-window gauges (the common case). API billing (always-on, or an 'auto'
-// fallback window that's currently live) → a small running-spend chip instead: the plan windows don't
-// apply, and real dollars ARE being spent, so it's worth keeping in view. `apiActive` is mirrored from
-// main (billing:getState) into the store and kept in sync by the bridge.
-function BillingStatus() {
-  const apiActive = useWorkspace((s) => s.apiActive)
-  const sessions = useWorkspace((s) => s.sessions)
-  if (!apiActive) return <RateLimitStatus />
-  const total = Object.values(sessions).reduce((sum, s) => sum + (s.spendUsd ?? 0), 0)
+// ── Billing status ──────────────────────────────────────────────────────────────
+function ApiSpendChip({ engineId, spend, showLabel }: { engineId: EngineId; spend?: ApiSpend; showLabel: boolean }) {
+  const cost = spend?.costUsd
+  const usd = cost == null ? null : cost > 0 && cost < 0.01 ? '<$0.01' : `~$${cost.toFixed(2)}`
+  const tokens = spend?.unpricedTokens ? `${spend.unpricedTokens.toLocaleString()} tokens` : null
+  const amount = [usd, tokens].filter(Boolean).join(' + ') || 'No usage'
   return (
-    <span className="flex items-center gap-4">
-      <span
-        className="cursor-default select-none"
-        title="Billing to your API account: real per-token spend. Details under Settings → Usage."
-      >
-        API · ~${total.toFixed(2)}
-      </span>
-      {/* No usage chips in API mode, so provider health rides its own compact chip here instead. */}
-      <ProviderOutagePill />
+    <span
+      className="cursor-default select-none"
+      title={`${engineShort(engineId)} API-key usage from Koda chats today. Dollar estimates use engine reports or published standard rates. Tokens shown separately have no verified price.`}
+    >
+      {showLabel && `${engineShort(engineId)} `}API today · {amount}
     </span>
   )
 }
 
-// ── Rate-limit windows (the plan's subscription caps) ─────────────────────────────
-// The account-level windows the TUI's /usage shows, surfaced ambiently next to the build info. The
-// engine reports whichever windows the plan has, and which those are varies (a verified Claude Ultra
-// account has no 5-hour limit). So the gauge is ALWAYS-PRESENT (empty/grayed before the first read,
-// like the context meter — a missing gauge reads as broken), but a window only appears once the engine
-// reports it (we never fabricate a window we can't see).
-function RateLimitStatus() {
-  // The footer is global chassis, not session-scoped: keep tabs on EVERY engine we have window data for,
-  // so blowing out Claude's 5-hour cap and switching to Codex still shows Claude's window — you can see
-  // when it frees up and switch back. Each engine is a separate subscription with its own caps. The
-  // active session's engine is always shown (anchored even when empty, like the context meter — a missing
-  // gauge reads as broken); other engines join once they've reported a window.
+function BillingStatus() {
+  const [api, setApi] = useState<ApiUsageSnapshot | null>(null)
+  useEffect(() => {
+    let revision = 0
+    const refresh = () => {
+      const read = ++revision
+      window.koda.getApiUsage().then((usage) => {
+        if (read === revision) setApi(usage)
+      }).catch(console.error)
+    }
+    const unsubscribe = window.koda.onSettingsChanged(refresh)
+    const timer = setInterval(refresh, 10_000)
+    refresh()
+    return () => {
+      revision += 1
+      unsubscribe()
+      clearInterval(timer)
+    }
+  }, [])
+
   const rateLimits = useWorkspace((s) => s.rateLimits)
   const providerDown = useWorkspace((s) => s.providerDown)
   const activeEngine = useWorkspace((s) => (s.activeId ? s.sessions[s.activeId]?.engineId : undefined) ?? 'claude')
@@ -561,16 +551,31 @@ function RateLimitStatus() {
     return () => clearInterval(t)
   }, [])
   // An engine in an incident always earns a chip (even before it has window data) so its health shows.
-  const engineIds = Array.from(new Set([activeEngine, ...Object.keys(rateLimits), ...Object.keys(providerDown)]))
+  const engineIds = Array.from(new Set([
+    activeEngine, ...Object.keys(rateLimits), ...Object.keys(providerDown), ...(api?.active ?? []),
+    ...Object.keys(api?.today ?? {}),
+  ]))
     .filter(isEngineId)
-    .filter((id) => id === activeEngine || providerDown[id] || hasWindowData(liveRateLimitWindows(rateLimits[id], nowSec)))
+    .filter((id) => id === activeEngine || providerDown[id] || api?.active.includes(id)
+      || api?.today[id] || hasWindowData(liveRateLimitWindows(rateLimits[id], nowSec)))
     .sort((a, b) => engineOrder(a) - engineOrder(b))
   const labelEngines = engineIds.length > 1
   return (
     <div className="flex items-center gap-4">
-      {engineIds.map((id) => (
-        <EngineWindows key={id} engineId={id} windows={liveRateLimitWindows(rateLimits[id], nowSec)} showLabel={labelEngines} nowSec={nowSec} />
-      ))}
+      {engineIds.map((id) => {
+        const apiActive = api?.active.includes(id)
+        const spend = api?.today[id]
+        return (
+          <span key={id} className="flex items-center gap-4">
+            {apiActive ? (
+              <ApiProviderHealth engineId={id} />
+            ) : (
+              <EngineWindows engineId={id} windows={liveRateLimitWindows(rateLimits[id], nowSec)} showLabel={labelEngines} nowSec={nowSec} />
+            )}
+            {(apiActive || spend) && <ApiSpendChip engineId={id} spend={spend} showLabel={labelEngines} />}
+          </span>
+        )
+      })}
     </div>
   )
 }

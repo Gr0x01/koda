@@ -142,6 +142,23 @@ describe('static preview path identity', () => {
     }
   })
 
+  it('serves a worktree session its own copy, named from its workspace', async () => {
+    const worktree = join(root, '.worktrees', 'wt')
+    mkdirSync(worktree, { recursive: true })
+    writeFileSync(join(worktree, 'page.html'), '<p>worktree</p>')
+    const { url } = await showStaticPreview(WIN_ID, root, 'page.html', 'session-1', worktree)
+    expect(url).toBe(`koda-preview://${previewToken()}/.worktrees/wt/page.html`)
+
+    // A workspace outside the served project has no URL the preview origin could answer.
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'koda-outside-')))
+    writeFileSync(join(outside, 'page.html'), '<p>outside</p>')
+    try {
+      await expect(showStaticPreview(WIN_ID, root, 'page.html', 'session-1', outside)).rejects.toThrow(/outside the project/)
+    } finally {
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
   it('still refuses a path that escapes the project or is not HTML', async () => {
     await expect(showStaticPreview(WIN_ID, root, '../escape.html', 'session-1')).rejects.toThrow(/outside the project/)
     await expect(showStaticPreview(WIN_ID, root, './', 'session-1')).rejects.toThrow(/\.html file/)

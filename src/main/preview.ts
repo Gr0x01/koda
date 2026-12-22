@@ -13,7 +13,7 @@ import { protocol, ipcMain, BrowserWindow, webFrameMain } from 'electron'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { stat } from 'node:fs/promises'
-import { extname, posix } from 'node:path'
+import { extname, posix, relative, sep } from 'node:path'
 import http from 'node:http'
 import https from 'node:https'
 import { IpcChannels } from '@shared/channels'
@@ -35,18 +35,21 @@ export const PREVIEW_SCHEME = 'koda-preview'
  * to the phone (LAN forwarder or Connect). `kind` distinguishes a live dev server from a static
  * koda-preview:// file; `winId` names the window whose project root a static file is served from.
  */
-const sessionPreviews = new Map<string, { url: string; kind: 'dev' | 'static'; winId: number }>()
+type Loopback = '127.0.0.1' | '::1'
+type SessionPreview =
+  | { kind: 'static'; url: string; winId: number }
+  | { kind: 'dev'; url: string; winId: number; loopback: Loopback; lifetime: AbortController; revision: string }
 
-/** The session's current preview URL (dev server or static), or undefined if it has none yet. */
-export function getSessionPreview(
-  sessionId: string,
-): { url: string; kind: 'dev' | 'static'; winId: number } | undefined {
+const sessionPreviews = new Map<string, SessionPreview>()
+
+export function getSessionPreview(sessionId: string): SessionPreview | undefined {
   return sessionPreviews.get(sessionId)
 }
 
-/** Forget a session's preview (session ended / server torn down) so the phone doesn't render a dead URL. */
 export function clearSessionPreview(sessionId: string): void {
+  const preview = sessionPreviews.get(sessionId)
   sessionPreviews.delete(sessionId)
+  if (preview?.kind === 'dev') preview.lifetime.abort()
 }
 
 /** Build the static entry URL for a window's preview. With `relPath` (a project-relative `.html`/`.htm`
@@ -199,12 +202,18 @@ export function previewAssetUrl(winId: number, relPath: string): string | undefi
  * behind the `preview_file` capability: nothing is special-cased to "mocks"; any contained `.html`
  * works. `containedReal` realpaths the target, so it throws on a path that escapes the root OR doesn't
  * exist — one check covers both, and never leaks which. Returns the served `koda-preview://` URL.
+ *
+ * `relPath` is relative to `fromRoot` — the session's workspace, which is where the agent and the
+ * user's links name files from — while the preview origin always serves the window's `projectPath`.
+ * They differ for a session working in a worktree, so the file is re-expressed against the served root
+ * rather than assuming the two spellings coincide (they would silently name the main checkout's copy).
  */
 export async function showStaticPreview(
   winId: number,
   projectPath: string,
   relPath: string,
   sessionId: string,
+  fromRoot: string = projectPath,
 ): Promise<{ url: string }> {
   // One canonical spelling per file: the restart descriptor pushed below is what the toolbar's
   // recent-previews list dedupes and marks current by, so `./mocks/a.html` and `mocks/a.html` must
@@ -212,14 +221,17 @@ export async function showStaticPreview(
   const rel = posix.normalize(relPath.trim()).replace(/^(?:\.\/|\/)+/, '')
   if (!/\.html?$/i.test(rel)) throw new Error('preview_file needs a path to an .html file')
   let file: string
+  let served: string
   try {
-    file = containedReal(projectPath, rel) // realpath: throws on escape OR missing
+    file = containedReal(fromRoot, rel) // realpath: throws on escape OR missing
+    served = relative(containedReal(projectPath), containedReal(projectPath, file)).split(sep).join('/')
   } catch {
     throw new Error(`can't preview "${relPath}" — it's outside the project or doesn't exist`)
   }
   if (!(await stat(file)).isFile()) throw new Error(`"${relPath}" is not a file`)
-  const url = staticPreviewUrl(winId, rel)
+  const url = staticPreviewUrl(winId, served)
   if (!url) throw new Error('this window has no project to preview into')
+  clearSessionPreview(sessionId)
   sessionPreviews.set(sessionId, { url, kind: 'static', winId })
   // Name the originating session: a window can host several sessions, and the push must land on the
   // one whose agent triggered it — NOT whichever session tab happens to be focused when it arrives.
@@ -511,7 +523,7 @@ const ANSI = /\x1b\[[0-9;]*m/g
 // Match a local dev-server URL and capture the port. Covers the JS dev servers (localhost/127.0.0.1)
 // AND Python's http.server / anything bound to all interfaces (0.0.0.0, [::], [::1]) — whatever host
 // the child prints, we always navigate the iframe to localhost:<port> (a browser can't load 0.0.0.0).
-const LOCAL_URL = /(https?):\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[[0-9a-fA-F:]+\]):(\d+)/i
+const LOCAL_URL = /(https?):\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d+)/i
 /** How long to wait for the child to announce a local URL AND for that URL to actually start serving,
  *  before giving up. Covers both phases — printing the port is instant; accepting a connection can lag
  *  a beat behind while the server binds. */
@@ -523,33 +535,29 @@ const PROBE_INTERVAL_MS = 250
  *  which already proves it's up, so we treat a per-probe timeout as "serving". */
 const PROBE_TIMEOUT_MS = 2_000
 
-/**
- * Probe `url` once: resolve true if the dev server accepts the connection (any HTTP response, OR the
- * socket connected but is slow to reply), false if it's not up yet (connection refused/reset). This is
- * the real "serving" signal — a printed `localhost:<port>` line is NOT: dev servers log it before the
- * port binds, and a compile-crash can kill the process a beat later. We only care that SOMETHING is
- * listening and speaking HTTP, not what it returns (a 500 error overlay still means the server is up
- * and the user will SEE it in the preview).
- */
-function probeServing(url: string): Promise<boolean> {
+/** Keep the address that actually answered. Two different servers can own the same port on
+ * IPv4 and IPv6. An explicit bind pins the probe, while localhost can resolve to either. */
+function probeServing(url: string, family: 4 | 6 | undefined): Promise<Loopback | null> {
   return new Promise((resolve) => {
-    let done = false
-    const settle = (v: boolean): void => {
-      if (done) return
-      done = true
-      resolve(v)
-    }
+    const loopback = (address?: string): Loopback | null =>
+      address === '::1' || address === '127.0.0.1' ? address : null
     const lib = url.startsWith('https') ? https : http
-    // Self-signed certs are the norm for a local https dev server — we're only pinging, not trusting it.
-    const req = lib.get(url, { timeout: PROBE_TIMEOUT_MS, rejectUnauthorized: false }, (res) => {
-      res.destroy() // response headers are enough; we don't read the body
-      settle(true)
+    const options = {
+      hostname: family === 6 ? '::1' : family === 4 ? '127.0.0.1' : 'localhost',
+      agent: false as const,
+      timeout: PROBE_TIMEOUT_MS,
+      rejectUnauthorized: false,
+    }
+    const req = lib.get(url, options, (res) => {
+      resolve(loopback(res.socket.remoteAddress))
+      res.destroy()
     })
     req.on('timeout', () => {
+      // A connected server can be compiling the first page. A connect timeout proves nothing.
+      resolve(loopback(req.socket?.remoteAddress))
       req.destroy()
-      settle(true) // connected but slow to answer ⇒ the server is up (busy compiling the first request)
     })
-    req.on('error', () => settle(false)) // ECONNREFUSED / reset ⇒ nothing listening yet
+    req.on('error', () => resolve(null))
   })
 }
 
@@ -616,12 +624,14 @@ export function startDevServer(
     // Poll the announced URL until it actually accepts a connection, THEN resolve — so the agent hears
     // "ready" only when the page truly loads, not when the child merely logged its port. The master
     // `timer` bounds the wait; a crash mid-poll trips the `exit` handler and stops us.
-    const confirmServing = async (url: string): Promise<void> => {
+    const confirmServing = async (url: string, family: 4 | 6 | undefined): Promise<void> => {
       while (!settled && isCurrent()) {
-        if (await probeServing(url)) {
+        const loopback = await probeServing(url, family)
+        if (loopback) {
           if (settled || !isCurrent()) return
           entry.url = url
-          sessionPreviews.set(sessionId, { url, kind: 'dev', winId })
+          clearSessionPreview(sessionId)
+          sessionPreviews.set(sessionId, { url, kind: 'dev', winId, loopback, lifetime: new AbortController(), revision: randomUUID() })
           // `restart` carries the command (+ cwd) so the user can bring this dev server back with one
           // click after it's killed on window close — the process can't survive, but re-running it can.
           BrowserWindow.fromId(winId)?.webContents.send(IpcChannels.previewShow, {
@@ -642,8 +652,9 @@ export function startDevServer(
       const m = LOCAL_URL.exec(buf.toString().replace(ANSI, ''))
       if (!m) return
       // Normalize 0.0.0.0/[::]/127.0.0.1 → localhost (a browser can't load 0.0.0.0), keep the scheme.
-      announced = `${m[1].toLowerCase()}://localhost:${m[2]}`
-      void confirmServing(announced)
+      const host = m[2].toLowerCase()
+      announced = `${m[1].toLowerCase()}://localhost:${m[3]}`
+      void confirmServing(announced, host === 'localhost' ? undefined : host.startsWith('[') ? 6 : 4)
     }
     child.stdout?.on('data', scan)
     child.stderr?.on('data', scan) // many dev servers print the URL to stderr
@@ -654,7 +665,11 @@ export function startDevServer(
       }),
     )
     child.on('exit', (code) => {
-      if (isCurrent()) devServers.delete(winId)
+      if (isCurrent()) {
+        devServers.delete(winId)
+        const current = sessionPreviews.get(sessionId)
+        if (current?.kind === 'dev' && current.winId === winId) clearSessionPreview(sessionId)
+      }
       // A server that had come up and then died: the renderer is pointed at a URL nothing answers now.
       notePreviewStopped(winId, entry.url)
       finish(() =>
@@ -675,7 +690,7 @@ export function startDevServer(
 export function killDevServer(winId: number): void {
   // The dev-server URL for this window is now dead — forget it so a later preview stream doesn't render
   // a stale localhost that would just show a blank/error frame (static previews for the window stay).
-  for (const [sid, p] of sessionPreviews) if (p.kind === 'dev' && p.winId === winId) sessionPreviews.delete(sid)
+  for (const [sid, p] of sessionPreviews) if (p.kind === 'dev' && p.winId === winId) clearSessionPreview(sid)
   const entry = devServers.get(winId)
   if (!entry) return
   devServers.delete(winId)

@@ -13,7 +13,6 @@ const OFF_SETTINGS = {
   replicaEnabled: false,
   dreamEnabled: false,
   remEnabled: false,
-  miniAppsEnabled: false,
   playwrightEnabled: false,
 }
 

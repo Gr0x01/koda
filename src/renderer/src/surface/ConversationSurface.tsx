@@ -4,6 +4,7 @@ import { ProjectIntake } from '../onboarding/ProjectIntake'
 import { ApprovalPrompt } from '../approval/ApprovalPrompt'
 import { TranscriptFind } from './TranscriptFind'
 import { anchorPlan } from './transcript-scroll'
+import { Caret } from '../Caret'
 import { AnimatePresence, cardVariants, motion } from '../motion'
 import { useWorkspace } from '../workspace/store'
 import { busyActivity } from '../workspace/activity'
@@ -75,6 +76,8 @@ export function ConversationSurface() {
   const modeRef = useRef<'follow' | 'anchor' | 'free'>('follow')
   /** The last scrollTop we wrote, so our own scrolls aren't mistaken for the reader's. */
   const lastSetTopRef = useRef(0)
+  /** While the jump button's smooth scroll is running: the furthest scrollTop it has reached. Null otherwise. */
+  const rideRef = useRef<number | null>(null)
   /** Room below the newest turn for it to scroll up into while anchored. Zero the rest of the time. */
   const [anchorPad, setAnchorPad] = useState(0)
   const [findOpen, setFindOpen] = useState(false)
@@ -161,6 +164,15 @@ export function ConversationSurface() {
   function onScroll(): void {
     const el = scrollRef.current
     if (!el) return
+    // The ride passes through the middle of the transcript, which must not read as the user stopping
+    // there. It only ever moves down, so the first move up is the reader taking over.
+    if (rideRef.current !== null) {
+      if (el.scrollTop >= rideRef.current) {
+        rideRef.current = el.scrollTop
+        return
+      }
+      rideRef.current = null
+    }
     // Our own writes fire this too. Ignoring them is what keeps an anchored turn from reading as the
     // user scrolling away from it the instant we place it.
     if (Math.abs(el.scrollTop - lastSetTopRef.current) < 2) return
@@ -203,16 +215,26 @@ export function ConversationSurface() {
     if (sessionId) openAgents(sessionId)
   }, [sessionId, openAgents])
 
-  // Jump-to-bottom button: smooth-scroll to the tail and follow again.
+  // Jump-to-bottom button: ride smoothly to the tail, then follow again. Following starts on landing
+  // (`landRide`), because a streamed line would otherwise cut the ride short with an instant snap.
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
-    modeRef.current = 'follow'
+    rideRef.current = el.scrollTop
+    modeRef.current = 'free'
     setAnchorPad(0)
-    pinnedRef.current = true
     setAtBottom(true)
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
   }, [])
+
+  // The ride aims at where the tail was when it began; settling covers whatever arrived on the way.
+  const landRide = useCallback(() => {
+    if (rideRef.current === null) return
+    rideRef.current = null
+    modeRef.current = 'follow'
+    pinnedRef.current = true
+    settle()
+  }, [settle])
 
   // After each content change, re-settle. Layout effect = no visible jump. `postureLocked` is a dep so
   // the trailing working indicator appearing/clearing keeps the tail in view even when it toggles
@@ -235,6 +257,7 @@ export function ConversationSurface() {
   // Switching sessions: show the newest message and follow. Re-snap across a few frames while still
   // following so already-laid-out/cached content (where ResizeObserver never fires) doesn't strand us.
   useLayoutEffect(() => {
+    rideRef.current = null
     modeRef.current = 'follow'
     setAnchorPad(0)
     pinnedRef.current = true
@@ -293,6 +316,7 @@ export function ConversationSurface() {
     // (There's a millisecond window where the turn just ended for the renderer but main still has a
     // queued dispatch's admission claimed; a fast Enter here does an ordinary send that main rejects into
     // the calm retryable banner — an accepted, deliberately-unfixed edge, not a lost message.)
+    rideRef.current = null
     pinnedRef.current = true
     modeRef.current = 'anchor'
     setAtBottom(true)
@@ -416,7 +440,7 @@ export function ConversationSurface() {
         </AnimatePresence>
         {/* pb-10 keeps the last message clear of the scrim below, so at rest it reads fully crisp;
             overflowing content scrolls up under the scrim and softens instead of hard-clipping. */}
-        <div ref={scrollRef} onScroll={onScroll} className="h-full overflow-y-auto px-4 pb-10">
+        <div ref={scrollRef} onScroll={onScroll} onScrollEnd={landRide} className="h-full overflow-y-auto px-4 pb-10">
           <div ref={contentRef}>
             <Transcript
               items={session.items}
@@ -448,11 +472,9 @@ export function ConversationSurface() {
               onClick={scrollToBottom}
               title="Jump to latest"
               aria-label="Jump to latest"
-              className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-surface text-text-muted shadow-pop transition-colors hover:text-text"
+              className="flex size-7 items-center justify-center rounded-full border border-border bg-surface text-text-muted shadow-soft transition-colors hover:text-text"
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                <path d="M12 5v14M19 12l-7 7-7-7" />
-              </svg>
+              <Caret size={14} />
             </motion.button>
             </div>
           )}

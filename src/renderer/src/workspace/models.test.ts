@@ -11,7 +11,7 @@ describe('shared model picker catalog', () => {
       providerCatalogs: providerModelCatalogs(),
     })
 
-    expect(choices[0]).toMatchObject({ id: 'fable', badge: 'Recommended' })
+    expect(choices.filter((choice) => choice.badge === 'Recommended').map((choice) => choice.id)).toEqual(['opus'])
     expect(choices).toContainEqual({
       id: 'claude-legacy-3-7',
       label: 'Legacy 3.7',

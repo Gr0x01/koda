@@ -1,3 +1,5 @@
+import { asProjectRoot, asWorkspaceRoot, type ProjectRoot, type WorkspaceRoot } from './workspace/coordinator'
+import { ipcRootScopes, type WindowRootChannel } from './workspace/ipc-root-scopes'
 import { app, BrowserWindow, dialog, ipcMain, shell, type WebContents } from 'electron'
 import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
@@ -133,12 +135,6 @@ import {
   ProjectDeleteResultSchema,
   DataIntegritySchema,
   RecentProjectsSchema,
-  MiniAppListSchema,
-  MiniAppStartRequestSchema,
-  MiniAppFrontRequestSchema,
-  MiniAppStartResultSchema,
-  MiniAppBridgeListSchema,
-  MiniAppBridgeConsentRequestSchema,
   AddRecentModelSchema,
   KodaSettingsSchema,
   KodaSettingsPatchSchema,
@@ -168,6 +164,7 @@ import {
   BillingSaveResultSchema,
   ApiKeySchema,
   ApiFallbackRequestSchema,
+  ApiUsageSnapshotSchema,
   PreviewRestartRequestSchema,
 } from '@shared/ipc'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -177,7 +174,7 @@ import { probeEngine } from './engine/probe'
 import { EngineSessionManager } from './engine/sessions'
 import { DreamScheduler } from './engine/dream'
 import { flushRendererState } from './renderer-state'
-import { loadUsageHistory } from './engine/usage-history'
+import { loadTodayApiSpend, loadUsageHistory } from './engine/usage-history'
 import { scanUsageTranscripts } from './engine/usage-scan'
 import { loadRateTable, priceScanBuckets } from './engine/usage-pricing'
 import { currentProviderStatus, refreshProviderStatus, setStatusWatchHooks } from './engine/status-watch'
@@ -263,10 +260,7 @@ import {
   settingsHealth,
   updateSettings,
   resetSettings,
-  loadMiniAppsEnabled,
 } from './settings'
-import { deleteProjectApps, listMiniApps, startRegisteredMiniApp, onMiniAppsChanged } from './mini-apps'
-import { bridgeAppState, setBridgeConsent, setBridgeSpendListener } from './app-bridge'
 import {
   initRemoteControl,
   registerRemoteIpcHandlers,
@@ -343,11 +337,27 @@ export function runDreamNow(): void {
  * names a cwd, so it can't read or write outside its own window's project (one-project-per-window).
  * Throws (rejecting the invoke) for a ProjectHome window with no project picked yet.
  */
-function rootForSender(sender: WebContents): string {
+function projectForSender(sender: WebContents): ProjectRoot {
   const win = BrowserWindow.fromWebContents(sender)
   const path = win ? projectPathForWindow(win.id) : undefined
   if (!path) throw new Error('no project open in this window')
-  return path
+  return asProjectRoot(path)
+}
+
+/** A renderer may select one of its project's sessions, never name a checkout or borrow another
+ * window's session id. A missing session is an error; only a request without an id uses the window. */
+function workspaceForSender(sender: WebContents, sessionId?: string): WorkspaceRoot {
+  const project = projectForSender(sender)
+  if (sessionId === undefined) return asWorkspaceRoot(project)
+  const win = BrowserWindow.fromWebContents(sender)
+  const owner = contextForSession(sessionId)
+  if (!win || (owner && owner.win.id !== win.id)) throw new Error('That session does not belong to this window.')
+  return getEngineSessions().sessionWorkspaceForProject(sessionId, project)
+}
+
+/** Workspace surfaces without a session still use the canonical checkout in this slice. */
+function rootForSender(sender: WebContents, channel: WindowRootChannel): ProjectRoot | WorkspaceRoot {
+  return ipcRootScopes[channel] === 'workspace' ? workspaceForSender(sender) : projectForSender(sender)
 }
 
 /** A successful Koda-owned filesystem mutation invalidates main's Library cache and wakes every open
@@ -502,8 +512,11 @@ export function registerIpcHandlers(): void {
     )
     // Pass the owning window so start() registers ownership + resolves the project cwd BEFORE spawn
     // (so the first event routes correctly and a fresh session runs in this window's project).
-    const ownerWindowId = BrowserWindow.fromWebContents(event.sender)?.id
+    const win = BrowserWindow.fromWebContents(event.sender)
+    if (!win) throw new Error('No workspace window owns this request.')
+    const ownerWindowId = win.id
     if (args.sessionId) {
+      workspaceForSender(event.sender, args.sessionId)
       return StartSessionResponseSchema.parse(
         await getEngineSessions().start({ ...args, ownerWindowId }),
       )
@@ -523,56 +536,65 @@ export function registerIpcHandlers(): void {
     return StartSessionResponseSchema.parse({ ...started, ...posture })
   })
 
-  ipcMain.handle(IpcChannels.sendTurn, async (_event, rawArgs: unknown) => {
+  ipcMain.handle(IpcChannels.sendTurn, async (event, rawArgs: unknown) => {
     const { sessionId, text, images } = SendTurnRequestSchema.parse(rawArgs)
+    workspaceForSender(event.sender, sessionId)
     // Await: the turn-boundary safety checkpoint must land before the turn reaches the engine.
     await getEngineSessions().sendTurn(sessionId, text, images)
   })
 
-  ipcMain.handle(IpcChannels.queueTurn, (_event, rawArgs: unknown) => {
+  ipcMain.handle(IpcChannels.queueTurn, (event, rawArgs: unknown) => {
     const { sessionId, text, displayText, images } = QueueTurnRequestSchema.parse(rawArgs)
+    workspaceForSender(event.sender, sessionId)
     // Queue-or-send: main decides whether the turn is live and never rejects with "already running".
     // Delivery is async and reported over the engine-event stream, so this resolves as soon as the slot
     // is accepted rather than awaiting the eventual turn.
     getEngineSessions().queueTurn(sessionId, text, displayText ?? text, images)
   })
 
-  ipcMain.handle(IpcChannels.cancelQueuedTurn, (_event, rawArgs: unknown) => {
+  ipcMain.handle(IpcChannels.cancelQueuedTurn, (event, rawArgs: unknown) => {
     const { sessionId } = SessionRefSchema.parse(rawArgs)
+    workspaceForSender(event.sender, sessionId)
     getEngineSessions().cancelQueuedTurn(sessionId)
   })
 
   ipcMain.handle(IpcChannels.queuedTurnsList, (event) =>
-    QueuedTurnSnapshotsSchema.parse(getEngineSessions().queuedTurnsForProject(rootForSender(event.sender))),
+    QueuedTurnSnapshotsSchema.parse(getEngineSessions().queuedTurnsForProject(rootForSender(event.sender, 'queuedTurnsList'))),
   )
 
-  ipcMain.handle(IpcChannels.compactSession, async (_event, rawArgs: unknown) => {
+  ipcMain.handle(IpcChannels.compactSession, async (event, rawArgs: unknown) => {
     const { sessionId } = SessionRefSchema.parse(rawArgs)
+    workspaceForSender(event.sender, sessionId)
     await getEngineSessions().compact(sessionId)
   })
 
-  ipcMain.handle(IpcChannels.interruptSession, (_event, rawArgs: unknown) => {
+  ipcMain.handle(IpcChannels.interruptSession, (event, rawArgs: unknown) => {
     const { sessionId } = SessionRefSchema.parse(rawArgs)
+    workspaceForSender(event.sender, sessionId)
     getEngineSessions().interrupt(sessionId)
   })
 
-  ipcMain.handle(IpcChannels.stopSubagent, (_event, rawArgs: unknown) => {
+  ipcMain.handle(IpcChannels.stopSubagent, (event, rawArgs: unknown) => {
     const { sessionId, taskId } = StopSubagentRequestSchema.parse(rawArgs)
+    workspaceForSender(event.sender, sessionId)
     getEngineSessions().stopSubagent(sessionId, taskId)
   })
 
-  ipcMain.handle(IpcChannels.askAside, (_event, rawArgs: unknown) => {
+  ipcMain.handle(IpcChannels.askAside, (event, rawArgs: unknown) => {
     const { sessionId, asideId, question } = AskAsideRequestSchema.parse(rawArgs)
+    workspaceForSender(event.sender, sessionId)
     getEngineSessions().askSideQuestion(sessionId, asideId, question)
   })
 
-  ipcMain.handle(IpcChannels.cancelAside, (_event, rawArgs: unknown) => {
+  ipcMain.handle(IpcChannels.cancelAside, (event, rawArgs: unknown) => {
     const { sessionId, asideId } = CancelAsideRequestSchema.parse(rawArgs)
+    workspaceForSender(event.sender, sessionId)
     getEngineSessions().cancelSideQuestion(sessionId, asideId)
   })
 
-  ipcMain.handle(IpcChannels.disposeSession, async (_event, rawArgs: unknown) => {
+  ipcMain.handle(IpcChannels.disposeSession, async (event, rawArgs: unknown) => {
     const { sessionId } = SessionRefSchema.parse(rawArgs)
+    workspaceForSender(event.sender, sessionId)
     removeSessionFromWindow(sessionId)
     try {
       await getEngineSessions().dispose(sessionId)
@@ -598,7 +620,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IpcChannels.sessionsLoad, (event): SessionsLoadResult => {
     let root: string
     try {
-      root = rootForSender(event.sender)
+      root = rootForSender(event.sender, 'sessionsLoad')
     } catch {
       return { ok: true, data: null, droppedSessions: 0, unreadableArchiveBodyIds: [] }
     }
@@ -625,7 +647,7 @@ export function registerIpcHandlers(): void {
     if (!win) return []
     try {
       return AdoptedHeadlessListSchema.parse(
-        getEngineSessions().adoptHeadlessForWindow(win.id, rootForSender(event.sender)),
+        getEngineSessions().adoptHeadlessForWindow(win.id, rootForSender(event.sender, 'sessionsAdoptHeadless')),
       )
     } catch {
       return []
@@ -636,7 +658,7 @@ export function registerIpcHandlers(): void {
     const parsed = PersistedSessionsSchema.safeParse(rawArgs)
     if (!parsed.success) return false // bad shape dropped, never thrown (persistence isn't a crash vector)
     try {
-      return getEngineSessions().persistProjectSessions(rootForSender(event.sender), parsed.data)
+      return getEngineSessions().persistProjectSessions(rootForSender(event.sender, 'sessionsSave'), parsed.data)
     } catch {
       /* no project for this window yet — nothing to persist */
       return false
@@ -651,7 +673,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IpcChannels.archivedLoad, (event): ArchivedLoadResult => {
     let root: string
     try {
-      root = rootForSender(event.sender)
+      root = rootForSender(event.sender, 'archivedLoad')
     } catch {
       return { ok: true, archived: [], droppedArchives: 0 }
     }
@@ -677,9 +699,14 @@ export function registerIpcHandlers(): void {
     }
     let root: string
     try {
-      root = rootForSender(event.sender)
+      root = rootForSender(event.sender, 'archivedSave')
     } catch {
       return false // no project for this window — nothing was written, and claiming otherwise would lie
+    }
+    try {
+      getEngineSessions().validateStoredWorkspaceRoots(root, parsed.data)
+    } catch {
+      return false
     }
     return saveArchivedMeta(root, parsed.data)
   })
@@ -688,7 +715,10 @@ export function registerIpcHandlers(): void {
     const id = z.string().safeParse(rawArgs)
     if (!id.success) return null
     try {
-      return loadArchivedBody(rootForSender(event.sender), id.data)
+      const project = rootForSender(event.sender, 'archivedLoadBody')
+      const body = loadArchivedBody(project, id.data)
+      if (body) getEngineSessions().rememberArchivedWorkspace(project, id.data)
+      return body
     } catch {
       return null // read failure → caller (restore) keeps the archive rather than destroying it
     }
@@ -698,7 +728,7 @@ export function registerIpcHandlers(): void {
     const parsed = z.object({ id: z.string(), items: z.array(z.unknown()) }).safeParse(rawArgs)
     if (!parsed.success) return false
     try {
-      return writeArchivedBody(rootForSender(event.sender), parsed.data.id, parsed.data.items)
+      return writeArchivedBody(rootForSender(event.sender, 'archivedWriteBody'), parsed.data.id, parsed.data.items)
     } catch {
       return false // no project for this window yet, or the body write failed
     }
@@ -708,7 +738,7 @@ export function registerIpcHandlers(): void {
     const id = z.string().safeParse(rawArgs)
     if (!id.success) return
     try {
-      deleteArchivedBody(rootForSender(event.sender), id.data)
+      deleteArchivedBody(rootForSender(event.sender, 'archivedDeleteBody'), id.data)
     } catch {
       /* no project for this window yet */
     }
@@ -717,44 +747,39 @@ export function registerIpcHandlers(): void {
   // Recovery is project-scoped (Settings → Recovery): root from the window, like the fs/git handlers.
   // The session-scoped checkpoint methods stay in the manager for the agent-driven (MCP) recovery.
   ipcMain.handle(IpcChannels.safetyList, async (event) =>
-    CheckpointListSchema.parse(await getEngineSessions().getProjectCheckpoints(rootForSender(event.sender))),
+    CheckpointListSchema.parse(await getEngineSessions().getProjectCheckpoints(rootForSender(event.sender, 'safetyList'))),
   )
 
   ipcMain.handle(IpcChannels.safetyRestore, async (event, rawArgs: unknown) => {
     const { checkpointId } = SafetyRestoreRequestSchema.parse(rawArgs)
-    const restored = await getEngineSessions().restoreProjectCheckpoint(rootForSender(event.sender), checkpointId)
+    const restored = await getEngineSessions().restoreProjectCheckpoint(rootForSender(event.sender, 'safetyRestore'), checkpointId)
     return CheckpointSchema.parse(restored)
   })
 
   ipcMain.handle(IpcChannels.safetyChanges, async (event, rawArgs: unknown) => {
     const { checkpointId } = SafetyChangesRequestSchema.parse(rawArgs)
-    return SafetyChangesResultSchema.parse(await checkpointChanges(rootForSender(event.sender), checkpointId))
+    return SafetyChangesResultSchema.parse(await checkpointChanges(rootForSender(event.sender, 'safetyChanges'), checkpointId))
   })
 
   ipcMain.handle(IpcChannels.safetyFileDiff, async (event, rawArgs: unknown) => {
     const { checkpointId, path, sessionId } = SafetyFileDiffRequestSchema.parse(rawArgs)
-    let root = rootForSender(event.sender)
-    if (sessionId) {
-      const win = BrowserWindow.fromWebContents(event.sender)
-      const owner = contextForSession(sessionId)
-      const sessionRoot = getEngineSessions().getSessionCwd(sessionId)
-      if (!win || owner?.win.id !== win.id || !sessionRoot)
-        throw new Error('that session does not belong to this window')
-      root = sessionRoot
-    }
+    const root = workspaceForSender(event.sender, sessionId)
     return SafetyFileDiffResultSchema.parse(
       await checkpointFileDiff(root, checkpointId, path),
     )
   })
 
   // Approval gate: the "Ask me" answer + the mode setting.
-  ipcMain.handle(IpcChannels.approvalResolve, (_event, rawArgs: unknown) => {
+  ipcMain.handle(IpcChannels.approvalResolve, (event, rawArgs: unknown) => {
     const { requestId, decision } = ApprovalResolveSchema.parse(rawArgs)
-    getEngineSessions().resolveApproval(requestId, decision)
+    const sessions = getEngineSessions()
+    const pending = sessions.pendingRequestsForProject(projectForSender(event.sender))
+    if (pending.some(request => request.requestId === requestId)) sessions.resolveApproval(requestId, decision)
   })
 
-  ipcMain.handle(IpcChannels.approvalSetMode, (_event, rawArgs: unknown) => {
+  ipcMain.handle(IpcChannels.approvalSetMode, (event, rawArgs: unknown) => {
     const { sessionId, mode } = SetApprovalModeSchema.parse(rawArgs)
+    workspaceForSender(event.sender, sessionId)
     getEngineSessions().setSessionApprovalMode(sessionId, mode)
   })
 
@@ -763,23 +788,23 @@ export function registerIpcHandlers(): void {
   )
 
   ipcMain.handle(IpcChannels.approvalPending, (event) =>
-    ApprovalRequestsSchema.parse(getEngineSessions().pendingRequestsForProject(rootForSender(event.sender))),
+    ApprovalRequestsSchema.parse(getEngineSessions().pendingRequestsForProject(rootForSender(event.sender, 'approvalPending'))),
   )
 
   ipcMain.handle(IpcChannels.completionList, async (event) =>
     TaskCompletionStatesSchema.parse(
-      await getEngineSessions().completionStatesForProject(rootForSender(event.sender)),
+      await getEngineSessions().completionStatesForProject(rootForSender(event.sender, 'completionList')),
     ),
   )
 
   ipcMain.handle(IpcChannels.stageReceiptList, (event) =>
-    StageReceiptsSchema.parse(getEngineSessions().stageReceiptsForProject(rootForSender(event.sender))),
+    StageReceiptsSchema.parse(getEngineSessions().stageReceiptsForProject(rootForSender(event.sender, 'stageReceiptList'))),
   )
 
   ipcMain.handle(IpcChannels.stageResolveLink, (event, rawArgs: unknown) => {
     const { sessionId, href } = ResolveStageLinkRequestSchema.parse(rawArgs)
     if (!sessionId)
-      return StageLinkTargetSchema.parse(resolveWorkspaceStageLink(rootForSender(event.sender), href))
+      return StageLinkTargetSchema.parse(resolveWorkspaceStageLink(rootForSender(event.sender, 'stageResolveLink'), href))
     const win = BrowserWindow.fromWebContents(event.sender)
     const owner = contextForSession(sessionId)
     if (!win || owner?.win.id !== win.id)
@@ -789,8 +814,9 @@ export function registerIpcHandlers(): void {
 
   // Model/effort pick-time push — records intent + broadcasts ModelEffortChanged (no respawn; the
   // renderer reattaches lazily on its next turn). Mirrors approvalSetMode.
-  ipcMain.handle(IpcChannels.modelEffortSet, (_event, rawArgs: unknown) => {
+  ipcMain.handle(IpcChannels.modelEffortSet, (event, rawArgs: unknown) => {
     const { sessionId, model, effort, engineId } = SetModelEffortSchema.parse(rawArgs)
+    workspaceForSender(event.sender, sessionId)
     getEngineSessions().setSessionModelEffort(sessionId, { model, effort, engineId })
   })
 
@@ -866,7 +892,7 @@ export function registerIpcHandlers(): void {
     let rel: string | undefined
     if (typeof rawArgs === 'string') {
       try {
-        const r = relative(rootForSender(event.sender), rawArgs)
+        const r = relative(rootForSender(event.sender, 'previewStaticUrl'), rawArgs)
         if (r && !r.startsWith('..') && !isAbsolute(r)) rel = r
       } catch {
         /* no project root → fall back to index.html */
@@ -878,7 +904,7 @@ export function registerIpcHandlers(): void {
     // realpath-throws on an escape OR a missing file — the same resolution the protocol handler does,
     // so this returns null in exactly the cases the iframe would 404 to the blank placeholder.
     try {
-      containedReal(rootForSender(event.sender), rel ?? 'index.html')
+      containedReal(rootForSender(event.sender, 'previewStaticUrl'), rel ?? 'index.html')
     } catch {
       return null
     }
@@ -900,7 +926,7 @@ export function registerIpcHandlers(): void {
     )
       return null
     const { docPath, ref } = rawArgs as { docPath: string; ref: string }
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'docAssetUrl')
     // Resolve the ref against the doc's own folder (markdown image paths are doc-relative), then map to
     // a project-relative key and containment-check it exactly as the protocol handler will.
     const abs = resolve(dirname(docPath), ref)
@@ -923,7 +949,7 @@ export function registerIpcHandlers(): void {
     if (!win) return null
     if (typeof rawArgs !== 'object' || rawArgs === null || typeof (rawArgs as { path?: unknown }).path !== 'string')
       return null
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'docDocumentUrl')
     let file: string
     try {
       file = containedReal(root, (rawArgs as { path: string }).path) // realpath: escape OR missing
@@ -943,10 +969,10 @@ export function registerIpcHandlers(): void {
     const win = BrowserWindow.fromWebContents(event.sender)
     if (!win) throw new Error('no window for this preview')
     const { sessionId, restart } = PreviewRestartRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = workspaceForSender(event.sender, sessionId)
     return restart.kind === 'dev'
-      ? startDevServer(win.id, root, restart.command, sessionId, restart.cwd)
-      : showStaticPreview(win.id, root, restart.relPath, sessionId)
+      ? startDevServer(win.id, root, restart.command, sessionId, containedReal(root, restart.cwd))
+      : showStaticPreview(win.id, projectPathForWindow(win.id) ?? root, restart.relPath, sessionId, root)
   })
 
   // The address bar's read of where the preview frame is (preview.ts `previewLocation`). Window-direct
@@ -960,7 +986,7 @@ export function registerIpcHandlers(): void {
   // main (renderer never names a cwd); retention is read live so a settings change applies next save.
   ipcMain.handle(IpcChannels.scratchSave, async (event, rawArgs: unknown) => {
     const { mediaType, dataBase64, fileName } = ScratchSaveRequestSchema.parse(rawArgs)
-    const path = await saveScratchWithRetention(rootForSender(event.sender), mediaType, dataBase64, fileName)
+    const path = await saveScratchWithRetention(rootForSender(event.sender, 'scratchSave'), mediaType, dataBase64, fileName)
     return ScratchSaveResultSchema.parse({ path })
   })
 
@@ -1011,7 +1037,7 @@ export function registerIpcHandlers(): void {
     const { offset, limit } = ScratchListRequestSchema.parse(rawArgs)
     let root: string
     try {
-      root = rootForSender(event.sender)
+      root = rootForSender(event.sender, 'scratchList')
     } catch {
       return ScratchListResultSchema.parse({ images: [], total: 0 })
     }
@@ -1026,7 +1052,7 @@ export function registerIpcHandlers(): void {
   const docMetaKey = (sender: WebContents, absPath: string): { root: string; rel: string } | null => {
     let root: string
     try {
-      root = rootForSender(sender)
+      root = projectForSender(sender)
     } catch {
       return null // no project for this window
     }
@@ -1051,16 +1077,16 @@ export function registerIpcHandlers(): void {
   // change event all belong to doc-commands.ts, which the agent's `star_document` tool calls too — one
   // command with two doors, rather than a UI mutation the agent has to imitate.
   ipcMain.handle(IpcChannels.docShelfList, async (event) =>
-    DocShelfSchema.parse(await readDocShelf(rootForSender(event.sender))),
+    DocShelfSchema.parse(await readDocShelf(rootForSender(event.sender, 'docShelfList'))),
   )
 
   ipcMain.handle(IpcChannels.docShelfSet, async (event, rawArgs: unknown) =>
-    DocShelfSchema.parse(await setDocStar(rootForSender(event.sender), DocStarRequestSchema.parse(rawArgs))),
+    DocShelfSchema.parse(await setDocStar(rootForSender(event.sender, 'docShelfSet'), DocStarRequestSchema.parse(rawArgs))),
   )
 
   ipcMain.handle(IpcChannels.docShelfAdoptLegacy, async (event, rawArgs: unknown) =>
     DocShelfSchema.parse(
-      await adoptLegacyDocStars(rootForSender(event.sender), LegacyDocStarsRequestSchema.parse(rawArgs)),
+      await adoptLegacyDocStars(rootForSender(event.sender, 'docShelfAdoptLegacy'), LegacyDocStarsRequestSchema.parse(rawArgs)),
     ),
   )
 
@@ -1069,7 +1095,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IpcChannels.docCreateInteractive, async (event, rawArgs: unknown) =>
     CreateInteractiveResultSchema.parse(
       await createInteractiveDocument(
-        rootForSender(event.sender),
+        rootForSender(event.sender, 'docCreateInteractive'),
         CreateInteractiveRequestSchema.parse(rawArgs),
       ),
     ),
@@ -1080,7 +1106,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IpcChannels.memoryWeight, (event) => {
     let root: string
     try {
-      root = rootForSender(event.sender)
+      root = rootForSender(event.sender, 'memoryWeight')
     } catch {
       return MemoryWeightSchema.parse({ present: false, chars: 0, heavy: false })
     }
@@ -1091,7 +1117,7 @@ export function registerIpcHandlers(): void {
   // project-scoped; a no-project window reads as a disabled surface rather than an error.
   ipcMain.handle(IpcChannels.backupStatus, async (event) => {
     try {
-      return BackupStatusSchema.parse(await getBackupStatus(rootForSender(event.sender)))
+      return BackupStatusSchema.parse(await getBackupStatus(rootForSender(event.sender, 'backupStatus')))
     } catch {
       return BackupStatusSchema.parse({
         enabled: false,
@@ -1103,7 +1129,7 @@ export function registerIpcHandlers(): void {
     }
   })
   ipcMain.handle(IpcChannels.backupNow, async (event) => {
-    return BackupStatusSchema.parse(await backupNow(rootForSender(event.sender)))
+    return BackupStatusSchema.parse(await backupNow(rootForSender(event.sender, 'backupNow')))
   })
   ipcMain.handle(IpcChannels.backupRecoveryCode, () => revealRecoveryCode())
   ipcMain.handle(IpcChannels.backupList, async () => {
@@ -1119,7 +1145,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IpcChannels.guardrailsList, (event) => {
     let root: string
     try {
-      root = rootForSender(event.sender)
+      root = rootForSender(event.sender, 'guardrailsList')
     } catch {
       root = ''
     }
@@ -1133,7 +1159,7 @@ export function registerIpcHandlers(): void {
   // save) right before writing — a rejected paste (no name, name clash) throws before any checkpoint.
   ipcMain.handle(IpcChannels.guardrailsSave, async (event, rawArgs: unknown) => {
     const req = GuardrailSaveRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'guardrailsSave')
     const res = await saveGuardrail(root, req, (write) =>
       getEngineSessions().withExternalProjectMutation(
         root,
@@ -1149,7 +1175,7 @@ export function registerIpcHandlers(): void {
   // reversible (flip it back), and it's config, not the agent editing the user's content.
   ipcMain.handle(IpcChannels.guardrailsSetEnabled, async (event, rawArgs: unknown) => {
     const { key, enabled } = GuardrailSetEnabledRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'guardrailsSetEnabled')
     // A pristine principle's toggle fans out to its member rule ids; a CUSTOMIZED principle (has an
     // override) toggles the override itself via its principle key; a skill/subagent key passes through.
     const overridden = key.startsWith('principle:') && key.slice('principle:'.length) in readOverrides(root)
@@ -1164,7 +1190,7 @@ export function registerIpcHandlers(): void {
   // — saveItemBody awaits it before touching disk, so a refusal leaves the old body intact.
   ipcMain.handle(IpcChannels.guardrailsSaveItemBody, async (event, rawArgs: unknown) => {
     const { kind, name, content } = GuardrailSaveItemBodyRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'guardrailsSaveItemBody')
     const res = await saveItemBody(root, { kind, name }, content, (write) =>
       withRequiredCheckpoint(
         root,
@@ -1180,7 +1206,7 @@ export function registerIpcHandlers(): void {
   // one has nothing to fall back to, so refuse the delete when it can't be made undoable.
   ipcMain.handle(IpcChannels.guardrailsRemoveItem, async (event, rawArgs: unknown) => {
     const ref = GuardrailItemRefSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'guardrailsRemoveItem')
     await removeGuardrailItem(root, ref, (write) =>
       withRequiredCheckpoint(root, `remove ${ref.kind} ${ref.name}`, 'nothing was removed.', write),
     )
@@ -1191,7 +1217,7 @@ export function registerIpcHandlers(): void {
   // the bundled member rules. Applies next session.
   ipcMain.handle(IpcChannels.guardrailsSetRuleOverride, async (event, rawArgs: unknown) => {
     const { principleId, text } = GuardrailRuleOverrideRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'guardrailsSetRuleOverride')
     await withRequiredCheckpoint(root, `edit rule ${principleId}`, 'the rule was left as it was.', () =>
       setRuleOverride(root, app.isPackaged ? process.resourcesPath : undefined, principleId, text),
     )
@@ -1202,7 +1228,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IpcChannels.skillsList, (event) => {
     let root: string
     try {
-      root = rootForSender(event.sender)
+      root = rootForSender(event.sender, 'skillsList')
     } catch {
       root = ''
     }
@@ -1227,7 +1253,7 @@ export function registerIpcHandlers(): void {
       await (active ? activateSkill(opts) : deactivateSkill(opts))
       return
     }
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'skillsSetActive')
     const opts = {
       id,
       scope,
@@ -1343,6 +1369,15 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IpcChannels.billingGetState, () => billingState())
 
   ipcMain.handle(IpcChannels.usageGetHistory, () => loadUsageHistory())
+  ipcMain.handle(IpcChannels.usageGetApi, async () => {
+    const sessions = getEngineSessions()
+    const today = await loadTodayApiSpend()
+    const engines = ['claude', 'codex'] as const
+    return ApiUsageSnapshotSchema.parse({
+      active: engines.filter((engine) => sessions.apiActive(engine)),
+      today,
+    })
+  })
 
   // The Usage page's single source: scan the CLIs' own transcripts, price with citable provenance.
   // One call returns everything so the page can hold its skeleton until one answer lands whole.
@@ -1456,12 +1491,12 @@ export function registerIpcHandlers(): void {
   // path rejects the invoke (the renderer surfaces it); main never reads outside the project.
   ipcMain.handle(IpcChannels.fsReadDir, async (event, rawArgs: unknown) => {
     const { path } = ReadDirRequestSchema.parse(rawArgs)
-    return ReadDirResultSchema.parse(await browseDir(rootForSender(event.sender), path))
+    return ReadDirResultSchema.parse(await browseDir(rootForSender(event.sender, 'fsReadDir'), path))
   })
 
   // The doc-first sidebar's flat Documents list. Read-only + contained.
   ipcMain.handle(IpcChannels.fsListDocs, async (event) => {
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'fsListDocs')
     const docs = await listProjectDocs(root)
     return ListDocsResultSchema.parse({ root, docs })
   })
@@ -1471,13 +1506,13 @@ export function registerIpcHandlers(): void {
   // eligibility and metadata rules, and silently omits paths that have gone stale.
   ipcMain.handle(IpcChannels.libraryResolve, async (event, rawArgs: unknown) => {
     const { rels } = LibraryResolveRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'libraryResolve')
     return LibraryResolveResultSchema.parse({ root, docs: await resolveProjectDocs(root, rels) })
   })
 
   ipcMain.handle(IpcChannels.fsReadFile, async (event, rawArgs: unknown) => {
     const { path } = ReadFileRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'fsReadFile')
     // A displayable image renders as a picture, not text. Skip reading its bytes into the renderer
     // (they'd just be a NUL-laden "binary" string) — resolve it to a contained koda-preview:// URL and
     // let the surface's <img> load it directly over the protocol.
@@ -1498,7 +1533,7 @@ export function registerIpcHandlers(): void {
   ipcMain.on(IpcChannels.fsWatchFile, (event, rawArgs: unknown) => {
     try {
       const { path } = ReadFileRequestSchema.parse(rawArgs)
-      watchProjectFile(event.sender, rootForSender(event.sender), path)
+      watchProjectFile(event.sender, rootForSender(event.sender, 'fsWatchFile'), path)
     } catch {
       /* no project / bad path — nothing to watch */
     }
@@ -1517,7 +1552,7 @@ export function registerIpcHandlers(): void {
   // fire-and-forget — a window with no project (rootForSender throws) simply watches nothing.
   ipcMain.on(IpcChannels.fsWatchDocs, (event) => {
     try {
-      watchProjectDocs(event.sender, rootForSender(event.sender))
+      watchProjectDocs(event.sender, rootForSender(event.sender, 'fsWatchDocs'))
     } catch {
       /* no project — nothing to watch */
     }
@@ -1534,7 +1569,7 @@ export function registerIpcHandlers(): void {
     // Resolve against the SESSION's cwd — its edits + diff baseline live there, which can differ from
     // the sender window's project root (a background session, or one launched in another folder). No
     // sessionId (manual File→Diff) falls back to the window root.
-    const root = (sessionId ? sessions.getSessionCwd(sessionId) : undefined) ?? rootForSender(event.sender)
+    const root = workspaceForSender(event.sender, sessionId)
     const baseSha = sessionId ? sessions.getDiffBaseline(sessionId) : undefined
     return DiffFileResultSchema.parse(await diffProjectFile(root, path, baseSha))
   })
@@ -1546,7 +1581,7 @@ export function registerIpcHandlers(): void {
   // resolved in main; the renderer never names the cwd.
   ipcMain.handle(IpcChannels.fsWriteFile, async (event, rawArgs: unknown) => {
     const { path, content } = WriteFileRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'fsWriteFile')
     return getEngineSessions().withExternalProjectMutation(
       root,
       { checkpointLabel: `edit to ${basename(path)}` },
@@ -1563,7 +1598,7 @@ export function registerIpcHandlers(): void {
   // so dies on the rename or move that is exactly when "where did this come from" is worth the most.
   ipcMain.handle(IpcChannels.fsCreateFile, async (event, rawArgs: unknown) => {
     const { name, parent, source } = CreateFileRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'fsCreateFile')
     return getEngineSessions().withExternalProjectMutation(root, {}, async () =>
       withProjectDocsRefresh(root, async () =>
         CreateFileResultSchema.parse({ path: await createProjectFile(root, name, parent, source) }),
@@ -1577,7 +1612,7 @@ export function registerIpcHandlers(): void {
   // target, so no content is destroyed and the move undoes by moving it back.
   ipcMain.handle(IpcChannels.fsRenamePath, async (event, rawArgs: unknown) => {
     const { from, to } = RenamePathRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'fsRenamePath')
     return getEngineSessions().withExternalProjectMutation(
       root,
       { checkpointLabel: `rename ${basename(from)}` },
@@ -1598,7 +1633,7 @@ export function registerIpcHandlers(): void {
   // behind it is unrecoverable, and the tree's own copy promises it can be undone.
   ipcMain.handle(IpcChannels.fsDeletePath, async (event, rawArgs: unknown) => {
     const { path, document } = DeletePathRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'fsDeletePath')
     if (document) {
       const prepared = await prepareProjectDocumentDelete(root, path)
       await withRequiredCheckpoint(
@@ -1625,7 +1660,7 @@ export function registerIpcHandlers(): void {
   // undoing an addition is deleting it, which the user can do by hand.
   ipcMain.handle(IpcChannels.fsDuplicatePath, async (event, rawArgs: unknown) => {
     const { path } = DuplicatePathRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'fsDuplicatePath')
     return getEngineSessions().withExternalProjectMutation(
       root,
       { checkpointLabel: `duplicate ${basename(path)}` },
@@ -1640,7 +1675,7 @@ export function registerIpcHandlers(): void {
   // undoable. Bytes ride over IPC; no external path is ever followed. Returns the new paths.
   ipcMain.handle(IpcChannels.fsImportFiles, async (event, rawArgs: unknown) => {
     const { destDir, files } = ImportFilesRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'fsImportFiles')
     return getEngineSessions().withExternalProjectMutation(
       root,
       { checkpointLabel: `import ${files.length} file(s)` },
@@ -1657,7 +1692,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IpcChannels.fsImportFilesFromMenu, async (event) => {
     const win = BrowserWindow.fromWebContents(event.sender)
     if (!win) return null
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'fsImportFilesFromMenu')
     const res = await dialog.showOpenDialog(win, { properties: ['openFile', 'multiSelections'] })
     if (res.canceled || !res.filePaths.length) return null
     const files = await Promise.all(
@@ -1680,14 +1715,14 @@ export function registerIpcHandlers(): void {
   // resolves the symlinked root), so the renderer can only surface its own project's files.
   ipcMain.handle(IpcChannels.fsRevealPath, async (event, rawArgs: unknown) => {
     const { path } = RevealPathRequestSchema.parse(rawArgs)
-    shell.showItemInFolder(containedReal(rootForSender(event.sender), path))
+    shell.showItemInFolder(containedReal(rootForSender(event.sender, 'fsRevealPath'), path))
   })
 
   // Open a file/folder in the OS default app. Contained like reveal; shell.openPath returns a
   // non-empty string on failure (e.g. no handler) — surface it as an error the renderer can show.
   ipcMain.handle(IpcChannels.fsOpenPath, async (event, rawArgs: unknown) => {
     const { path } = OpenPathRequestSchema.parse(rawArgs)
-    const err = await shell.openPath(containedReal(rootForSender(event.sender), path))
+    const err = await shell.openPath(containedReal(rootForSender(event.sender, 'fsOpenPath'), path))
     if (err) throw new Error(err)
   })
 
@@ -1697,7 +1732,7 @@ export function registerIpcHandlers(): void {
   // drag-state cleanup listeners only attach after that, so they can't fire mid-gesture).
   ipcMain.handle(IpcChannels.fsStartDrag, async (event, rawArgs: unknown) => {
     const { path } = StartDragRequestSchema.parse(rawArgs)
-    const file = containedReal(rootForSender(event.sender), path)
+    const file = containedReal(rootForSender(event.sender, 'fsStartDrag'), path)
     event.sender.startDrag({ file, icon: await app.getFileIcon(file) })
   })
 
@@ -1736,7 +1771,7 @@ export function registerIpcHandlers(): void {
   // Create a new folder (at the root, or inside `parent`) and return its path. No checkpoint.
   ipcMain.handle(IpcChannels.fsCreateDir, async (event, rawArgs: unknown) => {
     const { name, parent, home } = CreateDirRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'fsCreateDir')
     return getEngineSessions().withExternalProjectMutation(root, {}, async () =>
       withProjectDocsRefresh(root, async () =>
         CreateDirResultSchema.parse({ path: await createProjectDir(root, name, parent, home) }),
@@ -1750,7 +1785,7 @@ export function registerIpcHandlers(): void {
   // dependency README. Read-only, contained + capped in the service like the other fs reads.
   ipcMain.handle(IpcChannels.libraryQuery, async (event, rawArgs: unknown) => {
     const req = LibraryQueryRequestSchema.parse(rawArgs)
-    return LibraryQueryResultSchema.parse(await queryLibrary(rootForSender(event.sender), req))
+    return LibraryQueryResultSchema.parse(await queryLibrary(rootForSender(event.sender, 'libraryQuery'), req))
   })
 
   // The Library's second door: a question answered across the project's documents AND the conversations
@@ -1766,11 +1801,12 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IpcChannels.libraryAsk, async (event, rawArgs: unknown) => {
     const req = LibraryAskRequestSchema.parse(rawArgs)
     const sessions = getEngineSessions()
-    const root = rootForSender(event.sender)
-    const engineId = req.sessionId ? sessions.sessionEngine(root, req.sessionId) : undefined
+    const root = rootForSender(event.sender, 'libraryAsk')
+    if (req.sessionId !== undefined) workspaceForSender(event.sender, req.sessionId)
+    const engineId = req.sessionId !== undefined ? sessions.sessionEngine(root, req.sessionId) : undefined
     // A snapshotted owner that has since disappeared is not "no owner": falling through to the last
     // posture would silently move both the engine and billing path underneath the question.
-    if (req.sessionId && !engineId) throw new Error('the chat this question was asked from is no longer open')
+    if (req.sessionId !== undefined && !engineId) throw new Error('the chat this question was asked from is no longer open')
 
     const controller = new AbortController()
     const key = req.requestId ? libraryAskKey(event.sender, req.requestId) : undefined
@@ -1804,14 +1840,14 @@ export function registerIpcHandlers(): void {
   // contained + capped in the service. Read-only; root resolved per-window like the other fs reads.
   ipcMain.handle(IpcChannels.fsSearch, async (event, rawArgs: unknown) => {
     const { query, scope } = SearchRequestSchema.parse(rawArgs)
-    return SearchResultSchema.parse(await searchProject(rootForSender(event.sender), query, scope))
+    return SearchResultSchema.parse(await searchProject(rootForSender(event.sender, 'fsSearch'), query, scope))
   })
 
   // Project-wide replace: checkpoint the whole tree via safety-git FIRST (so the entire replace is one
   // undoable step from the recovery timeline), THEN rewrite occurrences. Contained + scoped in the service.
   ipcMain.handle(IpcChannels.fsReplaceAll, async (event, rawArgs: unknown) => {
     const { query, replacement, scope } = ReplaceRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'fsReplaceAll')
     // A bulk replace touches many files at once, so unlike a single edit it must NOT proceed without an
     // undo point — the overlay promises "undo from the recovery timeline". Abort if the checkpoint failed.
     return withRequiredCheckpoint(root, `replace “${query}”`, 'nothing was replaced.', async () =>
@@ -1825,11 +1861,11 @@ export function registerIpcHandlers(): void {
   // Read-only detect/status/log + the only mutations init/commit. Root per-window; the renderer
   // never names a path. detect/status/log fail soft to "not a repo" inside the service.
   ipcMain.handle(IpcChannels.gitDetect, async (event) =>
-    GitRepoInfoSchema.parse(await detectRepo(rootForSender(event.sender))),
+    GitRepoInfoSchema.parse(await detectRepo(rootForSender(event.sender, 'gitDetect'))),
   )
 
   ipcMain.handle(IpcChannels.gitStatus, async (event) => {
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'gitStatus')
     const status = await getStatus(root)
     await getEngineSessions().refreshCompletionStatesForProject(root)
     return GitStatusResultSchema.parse(status)
@@ -1837,11 +1873,11 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle(IpcChannels.gitGraph, async (event, rawArgs: unknown) => {
     const { limit } = GitGraphRequestSchema.parse(rawArgs)
-    return GitCommitGraphResultSchema.parse(await getCommitGraph(rootForSender(event.sender), limit))
+    return GitCommitGraphResultSchema.parse(await getCommitGraph(rootForSender(event.sender, 'gitGraph'), limit))
   })
 
   ipcMain.handle(IpcChannels.gitInit, async (event) => {
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'gitInit')
     const result = await initRepo(root)
     await getEngineSessions().refreshCompletionStatesForProject(root)
     return GitInitResultSchema.parse(result)
@@ -1851,7 +1887,7 @@ export function registerIpcHandlers(): void {
   // { ok:false, code } the renderer can branch on, instead of an Electron-wrapped reject string.
   ipcMain.handle(IpcChannels.gitCommit, async (event, rawArgs: unknown) => {
     const { message } = GitCommitRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'gitCommit')
     try {
       const { sha } = await commitAll(root, message)
       await getEngineSessions().refreshCompletionStatesForProject(root)
@@ -1868,7 +1904,7 @@ export function registerIpcHandlers(): void {
   // Same tagged-result contract as gitCommit.
   ipcMain.handle(IpcChannels.gitCommitPaths, async (event, rawArgs: unknown) => {
     const { message, paths } = GitCommitPathsRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'gitCommitPaths')
     try {
       const { sha } = await commitPaths(root, paths, message)
       await getEngineSessions().refreshCompletionStatesForProject(root)
@@ -1886,7 +1922,7 @@ export function registerIpcHandlers(): void {
   // Never rejects: a description that could fail would be a description that can block a save.
   ipcMain.handle(IpcChannels.gitProposeMessage, async (event, rawArgs: unknown) => {
     GitProposeMessageRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'gitProposeMessage')
     // Status first (cheap, and all the floor needs); the diff is read only if a turn will actually
     // run, so a save that takes the floor never pays for a whole `git diff` it cannot use.
     const status = await getStatus(root)
@@ -1904,7 +1940,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IpcChannels.gitRenameHead, async (event, rawArgs: unknown) => {
     const { sha, message } = GitRenameHeadRequestSchema.parse(rawArgs)
     try {
-      const res = await renameHead(rootForSender(event.sender), sha, message)
+      const res = await renameHead(rootForSender(event.sender, 'gitRenameHead'), sha, message)
       return GitCommitResultSchema.parse({ ok: true, sha: res.sha })
     } catch (err) {
       if (err instanceof UserGitError) {
@@ -1918,7 +1954,7 @@ export function registerIpcHandlers(): void {
   // (unsaved changes) and nothing_to_commit (files already match) get specific renderer copy.
   ipcMain.handle(IpcChannels.gitRestoreVersion, async (event, rawArgs: unknown) => {
     const { sha } = GitRestoreRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'gitRestoreVersion')
     try {
       const res = await getEngineSessions().withExternalProjectMutation(root, {}, () =>
         restoreVersion(root, sha),
@@ -1938,7 +1974,7 @@ export function registerIpcHandlers(): void {
   // undo point fails, like the bulk replace. Tagged result → calm per-failure copy in the renderer.
   ipcMain.handle(IpcChannels.gitDiscardFile, async (event, rawArgs: unknown) => {
     const { path } = GitDiscardFileRequestSchema.parse(rawArgs)
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'gitDiscardFile')
     try {
       const discarded = await getEngineSessions().withExternalProjectMutation(
         root,
@@ -1966,43 +2002,43 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle(IpcChannels.gitFileDiff, async (event, rawArgs: unknown) => {
     const { path, ref } = GitFileDiffRequestSchema.parse(rawArgs)
-    return DiffFileResultSchema.parse(await gitFileDiff(rootForSender(event.sender), path, ref))
+    return DiffFileResultSchema.parse(await gitFileDiff(rootForSender(event.sender, 'gitFileDiff'), path, ref))
   })
 
   ipcMain.handle(IpcChannels.gitCommitChanges, async (event, rawArgs: unknown) => {
     const { sha } = GitCommitChangesRequestSchema.parse(rawArgs)
-    return GitStatusResultSchema.parse(await commitChanges(rootForSender(event.sender), sha))
+    return GitStatusResultSchema.parse(await commitChanges(rootForSender(event.sender, 'gitCommitChanges'), sha))
   })
 
   // Branch Review (focus an unmerged branch) + the manual discard. Read-only overview/diff; discard is
   // the one user-confirmed destructive op (the renderer gates it behind a confirm with honest copy).
   ipcMain.handle(IpcChannels.gitBranchOverview, async (event, rawArgs: unknown) => {
     const { branch } = GitBranchRequestSchema.parse(rawArgs)
-    return GitBranchOverviewSchema.parse(await getBranchOverview(rootForSender(event.sender), branch))
+    return GitBranchOverviewSchema.parse(await getBranchOverview(rootForSender(event.sender, 'gitBranchOverview'), branch))
   })
 
   ipcMain.handle(IpcChannels.gitBranchFileDiff, async (event, rawArgs: unknown) => {
     const { branch, path } = GitBranchFileDiffRequestSchema.parse(rawArgs)
     return DiffFileResultSchema.parse(
-      await branchFileDiff(rootForSender(event.sender), branch, path),
+      await branchFileDiff(rootForSender(event.sender, 'gitBranchFileDiff'), branch, path),
     )
   })
 
   ipcMain.handle(IpcChannels.gitDiscardBranch, async (event, rawArgs: unknown) => {
     const { branch } = GitBranchRequestSchema.parse(rawArgs)
-    await discardBranch(rootForSender(event.sender), branch)
+    await discardBranch(rootForSender(event.sender, 'gitDiscardBranch'), branch)
   })
 
   // Backup: sync-state is read-only + offline (never fetches); push is a plain fast-forward push of
   // the current branch with the same tagged-result contract as gitCommit (auth/rejected → specific
   // codes the renderer routes to the agent).
   ipcMain.handle(IpcChannels.gitSyncState, async (event) =>
-    GitSyncStateSchema.parse(await getSyncState(rootForSender(event.sender))),
+    GitSyncStateSchema.parse(await getSyncState(rootForSender(event.sender, 'gitSyncState'))),
   )
 
   ipcMain.handle(IpcChannels.gitPush, async (event) => {
     try {
-      await pushToRemote(rootForSender(event.sender))
+      await pushToRemote(rootForSender(event.sender, 'gitPush'))
       return GitPushResultSchema.parse({ ok: true })
     } catch (err) {
       if (err instanceof UserGitError) {
@@ -2016,19 +2052,19 @@ export function registerIpcHandlers(): void {
   // The worktrees on disk (the checkouts a past session left behind, with their stranded dirty count).
   // Read-only; root per-window like the rest of user-git.
   ipcMain.handle(IpcChannels.gitWorktrees, async (event) =>
-    GitWorktreeListSchema.parse(await getWorktrees(rootForSender(event.sender))),
+    GitWorktreeListSchema.parse(await getWorktrees(rootForSender(event.sender, 'gitWorktrees'))),
   )
 
   // Leftovers from finished work (fully-merged branches + their clean checkouts) and the safe tidy.
   // Tidy recomputes the stray list in the main process — never trusts a renderer snapshot — and uses
   // only refusal-safe git (`branch -d` / plain `worktree remove`), so it can't lose unmerged work.
   ipcMain.handle(IpcChannels.gitMergedStrays, async (event) =>
-    GitMergedStrayListSchema.parse(await getMergedStrays(rootForSender(event.sender))),
+    GitMergedStrayListSchema.parse(await getMergedStrays(rootForSender(event.sender, 'gitMergedStrays'))),
   )
 
   ipcMain.handle(IpcChannels.gitTidyStrays, async (event, rawArgs: unknown) => {
     const { only } = GitTidyStraysRequestSchema.parse(rawArgs ?? {})
-    return GitTidyResultSchema.parse(await tidyMergedStrays(rootForSender(event.sender), only))
+    return GitTidyResultSchema.parse(await tidyMergedStrays(rootForSender(event.sender, 'gitTidyStrays'), only))
   })
 
   // Open a worktree in its OWN window (focus if already open) — never swaps the calling window in
@@ -2121,7 +2157,7 @@ export function registerIpcHandlers(): void {
   // Asked once per project mount, which makes it the natural moment to heal a one-file project into
   // the shared-guide pair (healGuidelinesPair — a no-op everywhere else).
   ipcMain.handle(IpcChannels.projectHasGuidelines, (event) => {
-    const root = rootForSender(event.sender)
+    const root = rootForSender(event.sender, 'projectHasGuidelines')
     healGuidelinesPair(root)
     const hasGuidelines = GUIDELINES_FILES.some((f) => existsSync(join(root, f)))
     return ProjectHasGuidelinesResultSchema.parse({ hasGuidelines })
@@ -2147,23 +2183,20 @@ export function registerIpcHandlers(): void {
     })
   })
 
-  // Delete a project: stop + deregister its mini apps, then move the folder (and its orphaned agent
-  // worktrees, if any) to the Trash — recoverable, never rm. The path must come from the recents/apps
-  // lists (same posture as miniApps:start: a compromised renderer can't trash arbitrary folders), and
-  // the project can't be open in a window — closing it stays the user's explicit step, never something
+  // Delete a project: move the folder (and its orphaned agent worktrees, if any) to the Trash —
+  // recoverable, never rm. The path must come from the recents list (a compromised renderer can't
+  // trash arbitrary folders), and the
+  // project can't be open in a window — closing it stays the user's explicit step, never something
   // main does out from under a live session.
   ipcMain.handle(IpcChannels.projectDelete, async (_event, rawArgs: unknown) => {
     const { path } = ProjectDeleteRequestSchema.parse(rawArgs)
-    const known =
-      loadAppState().recentProjects.includes(path) ||
-      (await listMiniApps()).some((a) => a.projectPath === path)
+    const known = loadAppState().recentProjects.includes(path)
     if (!known) throw new Error('that folder is not a Koda project')
     for (const win of BrowserWindow.getAllWindows()) {
       if (projectPathForWindow(win.id) === path) {
         throw new Error('this project is open in a window — close that window first')
       }
     }
-    await deleteProjectApps(path)
     // Purge the project's session stores BEFORE trashing the folder — the engine's store slug depends on
     // the path's realpath, which stops resolving once the folder is gone. Otherwise a same-name project
     // recreated at this path re-adopts the old sessions.
@@ -2173,66 +2206,6 @@ export function registerIpcHandlers(): void {
     if (existsSync(worktrees)) await shell.trashItem(worktrees)
     noteProjectDeleted(path)
     return ProjectDeleteResultSchema.parse({})
-  })
-
-  // Mini apps (the face — seam ③). List doubles as the renderer's feature gate: flag off ⇒ [] ⇒ no
-  // launcher rail, no App/Workshop toggle — one flag, read live, same posture as the broker verbs.
-  ipcMain.handle(IpcChannels.miniAppsList, async () =>
-    MiniAppListSchema.parse(loadMiniAppsEnabled() ? await listMiniApps() : []),
-  )
-
-  // Registry/run-state changes push to every window (a project window opened BEFORE the agent built
-  // its app must still learn the face exists — the graduation moment happens mid-session). Flag off ⇒
-  // never fires (nothing can register), and the re-fetch would return [] anyway.
-  onMiniAppsChanged(() => {
-    for (const win of BrowserWindow.getAllWindows()) win.webContents.send(IpcChannels.miniAppsChanged)
-  })
-
-  // Start is registry-validated in mini-apps.ts — the renderer can only start apps the agent installed,
-  // never run an arbitrary folder's entry command.
-  ipcMain.handle(IpcChannels.miniAppsStart, async (_event, rawArgs: unknown) => {
-    if (!loadMiniAppsEnabled()) throw new Error('mini apps are not enabled')
-    const { dir } = MiniAppStartRequestSchema.parse(rawArgs)
-    const { url } = await startRegisteredMiniApp(dir)
-    return MiniAppStartResultSchema.parse({ url })
-  })
-
-  // Already-open handoff: the tile's project has a live window. Surface it properly (project:open only
-  // calls focus(), which does nothing for a minimized/backgrounded window) and tell it to front the
-  // app's face, so clicking a tile always lands on the running app instead of a dead "already open" note.
-  ipcMain.handle(IpcChannels.miniAppsFront, async (_event, rawArgs: unknown) => {
-    if (!loadMiniAppsEnabled()) return
-    const { dir, projectPath } = MiniAppFrontRequestSchema.parse(rawArgs)
-    const win = windowForProject(realpathSync(projectPath))
-    if (!win) return // the window closed between list and click — the caller falls back to a fresh open
-    if (win.isMinimized()) win.restore()
-    win.show()
-    win.focus()
-    win.webContents.send(IpcChannels.uiFrontFace, dir)
-  })
-
-  // Lane B bridge: the Settings "may use your API key" toggle + per-app spend. Names come from the
-  // registry (the bridge store is keyed by dir only); same flag gate as the list.
-  ipcMain.handle(IpcChannels.miniAppsBridgeInfo, async () => {
-    if (!loadMiniAppsEnabled()) return MiniAppBridgeListSchema.parse([])
-    const apps = await listMiniApps()
-    const info = await Promise.all(
-      apps.map(async (a) => {
-        const s = await bridgeAppState(a.dir)
-        return { dir: a.dir, name: a.name, consent: s.consent, spend: s.spend }
-      }),
-    )
-    return MiniAppBridgeListSchema.parse(info)
-  })
-  ipcMain.handle(IpcChannels.miniAppsSetBridgeConsent, async (_event, rawArgs: unknown) => {
-    const { dir, allowed } = MiniAppBridgeConsentRequestSchema.parse(rawArgs)
-    // Only registered apps can be granted — a stray dir can't be pre-consented into the store.
-    if (!(await listMiniApps()).some((a) => a.dir === dir)) throw new Error('that app is not registered')
-    await setBridgeConsent(dir, allowed)
-  })
-  // Spend changes ride the existing miniApps:changed push so the Settings line refreshes live.
-  setBridgeSpendListener(() => {
-    for (const win of BrowserWindow.getAllWindows()) win.webContents.send(IpcChannels.miniAppsChanged)
   })
 
   // Renderer log forwarding is fire-and-forget (send/on, no reply). safeParse so a

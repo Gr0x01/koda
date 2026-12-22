@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Trash2 } from 'lucide-react'
-import type { BackupKept, MiniAppInfo } from '@shared/ipc'
+import type { BackupKept } from '@shared/ipc'
 import { useWorkspace } from './store'
 import { Button } from '../ui'
 
@@ -8,10 +8,6 @@ import { Button } from '../ui'
  * The ProjectHome screen (ui-workspace.md §9) — a window with no project yet. Pick a folder (native
  * dialog) or reopen a recent one; that becomes this window's project in place (one project per
  * window). If the folder is already open elsewhere, main focuses that window and we stay here.
- *
- * Mini apps (the FACE model): faced projects graduate OFF the recents list and onto the left app
- * rail — always visible, one click opens the project landing on its running face. The rail only
- * exists when registered apps exist (mini-apps flag off ⇒ the list is always empty ⇒ no rail).
  *
  * This screen is also the ONLY place a broken `koda-app-state.json` can be reported (the workspace's
  * data-integrity banner lives in Chassis, which a project-less window never renders). Its default state
@@ -22,9 +18,7 @@ import { Button } from '../ui'
 export function ProjectHome({ openCreate = false }: { openCreate?: boolean }) {
   const setProjectPath = useWorkspace((s) => s.setProjectPath)
   const setIntakePending = useWorkspace((s) => s.setIntakePending)
-  const setPendingFaceDir = useWorkspace((s) => s.setPendingFaceDir)
   const [recents, setRecents] = useState<string[]>([])
-  const [apps, setApps] = useState<MiniAppInfo[]>([])
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<string | null>(null)
   // Opened via "New Project…": land with the create modal up (main sends this one-shot).
@@ -35,23 +29,16 @@ export function ProjectHome({ openCreate = false }: { openCreate?: boolean }) {
 
   useEffect(() => {
     window.koda.getRecentProjects().then(setRecents).catch(() => {})
-    window.koda.miniAppsList().then(setApps).catch(() => {})
     // Optional-chained like the subscription below: a dev HMR reload can pair this renderer with a
     // preload that predates the channel, and staying quiet beats crashing the only way back in.
     window.koda
       .getDataIntegrity?.()
       .then((d) => setUnreadable(d?.projectListUnreadable ? { backupKept: d.projectListBackupKept } : null))
       .catch(() => {})
-    // A project graduating in another window surfaces on the rail here without a relaunch.
-    // Optional-chained: in dev, HMR can hand this renderer to a preload that predates the API.
-    return window.koda.onMiniAppsChanged?.(() => {
-      window.koda.miniAppsList().then(setApps).catch(() => {})
-    })
   }, [])
 
   function refetch(): void {
     window.koda.getRecentProjects().then(setRecents).catch(() => {})
-    window.koda.miniAppsList().then(setApps).catch(() => {})
   }
 
   async function open(path: string): Promise<void> {
@@ -76,31 +63,6 @@ export function ProjectHome({ openCreate = false }: { openCreate?: boolean }) {
     if (path) void open(path)
   }
 
-  // Open an app from the rail: same project-open flow, but stage which face to land on FIRST — the
-  // Chassis consumes pendingFaceDir on mount (one-shot, like intakePending) and fronts that app.
-  async function openApp(app: MiniAppInfo): Promise<void> {
-    setBusy(true)
-    setNote(null)
-    try {
-      const res = await window.koda.openProject({ path: app.projectPath })
-      if (res.alreadyOpen) {
-        // Already running in another window — surface it and front its face instead of dead-ending
-        // on a note that reads as "couldn't open". This window stays on Home.
-        await window.koda.miniAppsFront({ dir: app.dir, projectPath: app.projectPath })
-        setBusy(false)
-        return
-      }
-      setPendingFaceDir(app.dir)
-      setProjectPath(res.projectPath)
-    } catch (e) {
-      setNote(String(e))
-      setBusy(false)
-    }
-  }
-
-  // Faced projects live on the rail, not the recents list (they graduated).
-  const plainRecents = recents.filter((p) => !apps.some((a) => a.projectPath === p))
-
   return (
     // The Chassis title bar that normally moves the frameless window doesn't exist on this no-project
     // screen, so add the same top drag strip here. A full-screen drag region would swallow the OS
@@ -116,42 +78,6 @@ export function ProjectHome({ openCreate = false }: { openCreate?: boolean }) {
           </span>
         )}
       </div>
-      {apps.length > 0 && (
-        <nav
-          aria-label="Your apps"
-          className="absolute inset-y-0 left-0 flex w-[84px] flex-col items-center gap-2 overflow-y-auto border-r border-border bg-surface pb-4 pt-12"
-        >
-          <div className="mb-1 font-display text-[10px] font-semibold uppercase tracking-wider text-text-muted">
-            Apps
-          </div>
-          {apps.map((app) => (
-            <button
-              key={app.dir}
-              onClick={() => void openApp(app)}
-              onContextMenu={(e) => {
-                e.preventDefault()
-                setDeleting({ path: app.projectPath, name: app.name })
-              }}
-              disabled={busy}
-              title={app.name}
-              className="flex w-full flex-col items-center gap-1 px-1.5 py-1 disabled:opacity-50"
-            >
-              {app.iconDataUrl ? (
-                <img
-                  src={app.iconDataUrl}
-                  alt=""
-                  className="h-11 w-11 rounded-xl object-cover shadow-soft transition-transform hover:scale-105"
-                />
-              ) : (
-                <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-accent font-display text-lg font-semibold text-white shadow-soft transition-transform hover:scale-105">
-                  {(app.name[0] ?? '?').toUpperCase()}
-                </span>
-              )}
-              <span className="w-full truncate text-center text-[10px] text-text-muted">{app.name}</span>
-            </button>
-          ))}
-        </nav>
-      )}
       {creating && (
         <NewProjectModal
           onClose={() => setCreating(false)}
@@ -212,13 +138,13 @@ export function ProjectHome({ openCreate = false }: { openCreate?: boolean }) {
 
       {note && <p className="text-xs text-text-muted">{note}</p>}
 
-      {plainRecents.length > 0 && (
+      {recents.length > 0 && (
         <div className="w-full max-w-md">
           <h2 className="mb-2 px-1 font-display text-xs font-semibold uppercase tracking-wider text-text-muted">
             Recent
           </h2>
           <ul className="flex flex-col gap-1">
-            {plainRecents.map((path) => (
+            {recents.map((path) => (
               <li
                 key={path}
                 className="group flex items-center gap-1 rounded-xl border border-transparent transition-colors hover:border-border hover:bg-surface"

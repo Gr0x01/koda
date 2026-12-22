@@ -2,18 +2,19 @@
  * Daily usage history — a tiny fail-soft JSON rollup in userData (same pattern as settings.ts /
  * assist/labels.ts; not a DB). Each completed turn folds into the current local day's bucket, keyed
  * by model. This is the "where did my month go" record that outlives the in-memory open/restored
- * sessions (which only cover what's currently loaded). Cost mirrors the turn's `total_cost_usd`; on a subscription it's the API-
- * equivalent estimate the plan covers, in API mode the real billed amount — same as `spendUsd`.
+ * sessions (which only cover what's currently loaded). API-key usage is booked separately within
+ * the same day so subscription estimates never contribute to the footer's API amount.
  */
 import { app } from 'electron'
 import { copyFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../atomic-write'
-import type { ModelSpend, ModelTurnUsage, RateLimitInfo, UsageHistoryDay } from '@shared/ipc'
+import type { ApiSpend, EngineId, ModelSpend, ModelTurnUsage, RateLimitInfo, UsageHistoryDay } from '@shared/ipc'
+import { CACHE_READ_MULTIPLIER, CACHE_WRITE_MULTIPLIER, publishedRate, rateForPrompt } from '@shared/model-pricing'
 import { log } from '../logger'
-import type { EngineId } from '@shared/ipc'
 
-type StoredDay = Omit<UsageHistoryDay, 'date'>
+type ApiSpendByEngine = Partial<Record<EngineId, ApiSpend>>
+type StoredDay = Omit<UsageHistoryDay, 'date'> & { api?: ApiSpendByEngine }
 type Stored = { version: 1; days: Record<string, StoredDay> }
 
 /** Keep roughly a quarter of history; older days are pruned on write so the file stays small. */
@@ -85,6 +86,60 @@ function prune(s: Stored): void {
 // Serialize read/modify/write so concurrent turns (multi-session) don't clobber each other's day bucket.
 let chain: Promise<void> = Promise.resolve()
 
+function recordDay(update: (day: StoredDay) => void): void {
+  const date = localDay()
+  chain = chain
+    .then(() => {
+      const { store, writable } = read()
+      if (!writable) return
+      const day = store.days[date] ?? emptyDay()
+      update(day)
+      store.days[date] = day
+      prune(store)
+      write(store)
+    })
+    .catch(() => {})
+}
+
+type ApiTokens = Omit<ModelTurnUsage, 'costUsd'> & { costUsd?: number }
+
+function addApiSpend(day: StoredDay, engine: EngineId, tokens: ApiTokens[], costUsd?: number): void {
+  day.api ??= {}
+  const spend = day.api[engine] ??= { costUsd: null, unpricedTokens: 0 }
+  if (costUsd != null) {
+    spend.costUsd = (spend.costUsd ?? 0) + costUsd
+    return
+  }
+  for (const m of tokens) {
+    if (m.costUsd != null && m.costUsd > 0) {
+      spend.costUsd = (spend.costUsd ?? 0) + m.costUsd
+      continue
+    }
+    const prompt = m.inputTokens + m.cacheReadTokens + m.cacheCreationTokens
+    const rate = publishedRate(m.model)
+    if (!rate) {
+      spend.unpricedTokens += prompt + m.outputTokens
+      continue
+    }
+    const base = rateForPrompt(rate, prompt)
+    const input = m.inputTokens
+      + m.cacheReadTokens * (rate.cacheReadMultiplier ?? CACHE_READ_MULTIPLIER)
+      + m.cacheCreationTokens * CACHE_WRITE_MULTIPLIER
+    const cost = (input * base.inputPerMTok + m.outputTokens * base.outputPerMTok) / 1_000_000
+    spend.costUsd = (spend.costUsd ?? 0) + cost
+  }
+}
+
+/** Codex streams usage as requests finish, including usage received after the chat has stopped. */
+export function recordApiTokens(engine: EngineId, tokens: ApiTokens): void {
+  recordDay((day) => addApiSpend(day, engine, [tokens]))
+}
+
+export async function loadTodayApiSpend(): Promise<ApiSpendByEngine> {
+  await chain
+  return read().store.days[localDay()]?.api ?? {}
+}
+
 /**
  * Fold one completed turn into today's rollup. Fire-and-forget — callers never await. `costEstimate`
  * is the provider's authoritative total when it reports one; `models` carries normalized per-model
@@ -94,45 +149,38 @@ export function recordTurnUsage(
   models: ModelTurnUsage[] | undefined,
   costEstimate: number | undefined,
   engineId: EngineId = 'claude',
+  apiBilled = false,
 ): void {
   if (!models?.length && !costEstimate) return
-  chain = chain
-    .then(() => {
-      const { store, writable } = read()
-      if (!writable) return
-      const date = localDay()
-      const day = store.days[date] ?? emptyDay()
-      const turnCost = costEstimate ?? sumCost(models ?? [])
-      day.turns += 1
-      day.costUsd += turnCost
-      day.byEngine = day.byEngine ?? {}
-      day.byEngine[engineId] = (day.byEngine[engineId] ?? 0) + turnCost
-      for (const m of models ?? []) {
-        day.inputTokens += m.inputTokens
-        day.outputTokens += m.outputTokens
-        day.cacheReadTokens += m.cacheReadTokens
-        day.cacheCreationTokens += m.cacheCreationTokens
-        const acc: ModelSpend | undefined = day.byModel[m.model]
-        day.byModel[m.model] = {
-          costUsd: (acc?.costUsd ?? 0) + m.costUsd,
-          inputTokens: (acc?.inputTokens ?? 0) + m.inputTokens,
-          outputTokens: (acc?.outputTokens ?? 0) + m.outputTokens,
-          cacheReadTokens: (acc?.cacheReadTokens ?? 0) + m.cacheReadTokens,
-          cacheCreationTokens: (acc?.cacheCreationTokens ?? 0) + m.cacheCreationTokens,
-        }
+  recordDay((day) => {
+    const turnCost = costEstimate ?? sumCost(models ?? [])
+    day.turns += 1
+    day.costUsd += turnCost
+    day.byEngine = day.byEngine ?? {}
+    day.byEngine[engineId] = (day.byEngine[engineId] ?? 0) + turnCost
+    for (const m of models ?? []) {
+      day.inputTokens += m.inputTokens
+      day.outputTokens += m.outputTokens
+      day.cacheReadTokens += m.cacheReadTokens
+      day.cacheCreationTokens += m.cacheCreationTokens
+      const acc: ModelSpend | undefined = day.byModel[m.model]
+      day.byModel[m.model] = {
+        costUsd: (acc?.costUsd ?? 0) + m.costUsd,
+        inputTokens: (acc?.inputTokens ?? 0) + m.inputTokens,
+        outputTokens: (acc?.outputTokens ?? 0) + m.outputTokens,
+        cacheReadTokens: (acc?.cacheReadTokens ?? 0) + m.cacheReadTokens,
+        cacheCreationTokens: (acc?.cacheCreationTokens ?? 0) + m.cacheCreationTokens,
       }
-      store.days[date] = day
-      prune(store)
-      write(store)
-    })
-    .catch(() => {})
+    }
+    if (apiBilled) addApiSpend(day, engineId, models ?? [], costEstimate)
+  })
 }
 
 /** Recent daily rollups, newest first (default last 30 days) — for the Usage view's History section. */
 export function loadUsageHistory(maxDays = 30): UsageHistoryDay[] {
   const { store } = read()
   return Object.entries(store.days)
-    .map(([date, d]) => ({ date, ...d }))
+    .map(([date, { api: _api, ...d }]) => ({ date, ...d }))
     .sort((a, b) => b.date.localeCompare(a.date))
     .slice(0, maxDays)
 }

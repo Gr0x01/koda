@@ -15,7 +15,7 @@ describe('compactToolOutput', () => {
   it('compacts top-level and delegated tool fields without mutating the live transcript', () => {
     const long = `old-${'x'.repeat(3_000)}-LATEST`
     const items = [
-      { kind: 'tool', result: long, liveOutput: long },
+      { kind: 'tool', result: long, liveOutput: long, elapsedSeconds: 23 },
       {
         kind: 'subagent',
         children: [
@@ -29,6 +29,8 @@ describe('compactToolOutput', () => {
     const compactedChild = (compacted[1] as { children: { result?: string }[] }).children[1]
     const liveChild = (items[1] as { children: { result?: string }[] }).children[1]
 
+    expect(compacted[0]).not.toHaveProperty('elapsedSeconds')
+    expect(items[0].elapsedSeconds).toBe(23)
     expect(compacted[0].result).toHaveLength(2_000)
     expect(compacted[0].liveOutput).toHaveLength(2_000)
     expect(compactedChild?.result).toHaveLength(2_000)

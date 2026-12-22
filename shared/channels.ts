@@ -210,27 +210,10 @@ export const IpcChannels = {
   // Native File menu → focused project renderer. File creation/import already lives in the
   // renderer store, so the menu asks that one source of truth to perform the action.
   uiFileCommand: 'ui:fileCommand',
-  // Delete a project from the home screen: stops + deregisters its mini apps, moves the folder to
+  // Delete a project from the home screen: moves the folder to
   // the Trash (recoverable, never rm), and drops it from recents. Main validates the path came from
-  // the recents/apps lists and refuses while the project is open in a window.
+  // the recents list and refuses while the project is open in a window.
   projectDelete: 'project:delete',
-  // Mini apps (the face — seam ③): the launcher rail lists registered apps; the face view starts one
-  // and embeds its served URL. Both flag-gated in main (loadMiniAppsEnabled). See mini-apps.ts.
-  miniAppsList: 'miniApps:list',
-  miniAppsStart: 'miniApps:start',
-  // main→renderer push (no payload): the registry or an app's run state changed — the agent installed,
-  // started, or stopped one mid-session. Windows re-fetch the list so the rail/toggle/face appear live.
-  miniAppsChanged: 'miniApps:changed',
-  // Lane B bridge (app-bridge.ts): per-app "may use your API key" consent + recorded spend, for the
-  // Settings toggle. Same flag gate as the list (flag off ⇒ []).
-  miniAppsBridgeInfo: 'miniApps:bridgeInfo',
-  miniAppsSetBridgeConsent: 'miniApps:setBridgeConsent',
-  // Clicking an app tile whose project is already open in another window: main surfaces that window
-  // (restore if minimized, show, focus) and pushes uiFrontFace so it flips to the app's face — never
-  // a dead-end "already open" note. See ProjectHome.openApp / mini-apps-plan.md FACE model.
-  miniAppsFront: 'miniApps:front',
-  // main→renderer push: front this project window's app face for the given dir (payload { dir }).
-  uiFrontFace: 'ui:frontFace',
   // Approval gate — the permission broker's "Ask me" round-trip. A request pushes
   // main→renderer; the user's decision + the mode setting flow renderer→main.
   approvalRequest: 'approval:request',
@@ -381,6 +364,7 @@ export const IpcChannels = {
   billingGetState: 'billing:getState',
   // Daily usage history rollup (Settings → Usage) — read-only.
   usageGetHistory: 'usage:getHistory',
+  usageGetApi: 'usage:getApi',
   // Whole-subscription transcript scan + priced buckets (Settings → Usage) — read-only.
   usageGetScanSummary: 'usage:getScanSummary',
   billingSaveApiKey: 'billing:saveApiKey',

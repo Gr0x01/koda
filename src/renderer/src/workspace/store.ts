@@ -1,14 +1,13 @@
+import { applyToolProgress } from '../transcript/tool-progress'
 import { create } from 'zustand'
 import {
   attachedFilesNote,
   clampLayout,
   DEFAULT_LAYOUT,
-  faceTurnText,
   undoPointRefusal,
 } from '@shared/ipc'
 import { compactTranscriptToolOutput } from '@shared/tool-output'
 import {
-  appendLiveToolOutput,
   attachTurnFailureToTranscript,
   hasRunningDelegation,
   isTopLevelTurnActivity,
@@ -18,12 +17,6 @@ import {
   supersedeTurnFailure,
   terminalAttentionKind,
 } from '@shared/delegation'
-import {
-  appSummonThread,
-  faceDayKey,
-  faceDayLabel,
-  rememberAppSummonThread,
-} from '@shared/face-thread'
 import type {
   ApprovalMode,
   ApprovalRequest,
@@ -38,7 +31,6 @@ import type {
   EngineEvent,
   EngineId,
   GitStatusFile,
-  MiniAppInfo,
   LegacyKeptDocPathChange,
   ModelSpend,
   PreviewRestart,
@@ -69,6 +61,7 @@ import type {
 } from '../transcript/Transcript'
 import type { TaskRow } from '../transcript/TaskList'
 import { engineCapabilities } from '@shared/engine-capabilities'
+import { isSubscriptionWideWindow } from '@shared/rate-limits'
 import { resolveDocFormat } from '@shared/document-contract'
 import {
   isProvisionalSessionTitle,
@@ -766,18 +759,6 @@ interface WorkspaceStore {
    *  folder opened with no CLAUDE.md/AGENTS.md). The user describes the project → the agent authors its
    *  guidelines. In-memory + one-shot: cleared on skip (remembered per-project) / once intake starts. */
   intakePending: boolean
-  /** Registered mini apps (ALL projects) + supervisor state, refreshed on workspace mount. [] when the
-   *  mini-apps flag is off — the list IS the renderer's feature gate (no rail, no App/Workshop toggle).
-   *  See mini-apps-plan.md "Desktop FACE model". */
-  miniApps: MiniAppInfo[]
-  /** The app fronting this window (its absolute dir); null = plain workspace, no face. */
-  faceDir: string | null
-  /** Figure-ground: 'app' = the face full-bleed over the chassis; 'workshop' = the normal workspace
-   *  (the face keeps running behind it — same process the Preview surface shows). */
-  faceView: 'app' | 'workshop'
-  /** Set by ProjectHome's app rail right before swapping this window to the app's project: which face
-   *  to land on. Consumed + cleared by the Chassis on mount (same one-shot pattern as intakePending). */
-  pendingFaceDir: string | null
   layout: WorkspaceLayout
   /** Open file/preview surfaces, keyed by session — the dock shows the active session's editor. See
    *  EditorState; read via the `activeEditor(state)` selector, never indexed directly at call sites. */
@@ -1067,21 +1048,6 @@ interface WorkspaceStore {
   /** Flag this window's project to show the intake empty-state. Set by ProjectHome right after
    *  createProject (immediate, no flash); the open-time `maybeOfferIntake` covers existing folders. */
   setIntakePending: (pending: boolean) => void
-  // Mini apps (the face)
-  setPendingFaceDir: (dir: string | null) => void
-  /** Re-read the registered-apps list from main (workspace mount / rail refresh). Fails soft. */
-  refreshMiniApps: () => Promise<void>
-  /** Front an app's face (figure-ground flip to 'app'). */
-  openFace: (dir: string) => void
-  /** Flip between the face and the workshop without dropping which app is fronted. */
-  setFaceView: (view: 'app' | 'workshop') => void
-  /** The face's summon: a quick data/build turn to this project's agent without leaving the app.
-   *  Grounds the turn in which app the user is looking at; starts a session if none is live. Returns
-   *  false if nothing was dispatched (blank text / busy session / no fronted app). */
-  /** Dispatch an ask-or-fix turn into the app's summon thread. Resolves to the session id the turn
-   *  landed in (so the face can pin its busy/reply/question watchers to THAT session, never whatever
-   *  is active), or null when the thread is mid-turn / the app is gone. */
-  sendFaceTurn: (args: { text: string }) => Promise<string | null>
   /** Offer intake when a project is opened with no guidelines yet — the common case (existing folders,
    *  not just New project). Skips if it has sessions, was skipped before (per-project), or already has a
    *  CLAUDE.md/AGENTS.md (never re-author existing guidelines). Called once on project mount. */
@@ -1169,7 +1135,9 @@ interface WorkspaceStore {
    *  belongs to the session that triggered it, not whichever tab is focused); otherwise the active
    *  session (a user click). Agent-pushed (`respectPin`) leaves a pinned stage alone; a user click
    *  always brings it on stage. */
-  openPreview: (url: string, opts?: { respectPin?: boolean; sessionId?: string }) => void
+  /** `followEdit`: the push answers an agent's edit to a page, not a deliberate handoff, so it obeys the
+   *  same hold rules as an edit's diff: no attention mark, and a pinned, held, or hidden Stage stays put. */
+  openPreview: (url: string, opts?: { respectPin?: boolean; sessionId?: string; followEdit?: boolean }) => void
   /** Remember how to bring a session's preview back (from the `preview:show` push): the front of its
    *  recent-previews list, so the empty stage can offer a one-click "Restart preview" after the
    *  surface/dev-server is gone and the Preview toolbar can flip back to an earlier one. Persisted. */
@@ -1431,7 +1399,6 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
     // leave its mark for this unrelated turn to answer.
     if (!opts.compact) compactPending.delete(id)
     const needsReattach = !active.live
-    const cwd = active.cwd
     // Synchronous guard: two dispatches in one tick (before `busy` flushes) could both spawn a second
     // `claude --resume` and orphan the first child.
     if (needsReattach && reattaching.has(id)) return false
@@ -1481,7 +1448,6 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
         // still good, starts clean when it isn't, and main recovers a session whose engine lost the
         // conversation outright. Nothing here has to reason about what a resumable conversation is.
         await window.koda.startSession({
-          cwd,
           sessionId: id,
           planMode,
           model,
@@ -1877,10 +1843,6 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
     defaultApprovalMode: 'auto',
     projectPath: null,
     intakePending: false,
-    miniApps: [],
-    faceDir: null,
-    faceView: 'workshop',
-    pendingFaceDir: null,
     layout: { mode: 'focus' },
     editors: {},
     openDirs: [],
@@ -2134,14 +2096,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
           }
           break
         case 'ToolProgress':
-          patchSession(sid, (s) => ({
-            ...s,
-            items: s.items.map((it) =>
-              it.kind === 'tool' && it.toolUseId === e.id
-                ? { ...it, liveOutput: appendLiveToolOutput(it.liveOutput, e.output) }
-                : it,
-            ),
-          }))
+          patchSession(sid, (s) => ({ ...s, items: applyToolProgress(s.items, e) }))
           break
         case 'PlanUpdate':
           mutateTaskList(sid, () => e.steps)
@@ -2197,8 +2152,20 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
               // Only for edits inside THIS session's cwd — that's the safety-git root the diff resolves
               // against (see the fs:diffFile handler). An edit outside it (a global ~/.claude file) can't
               // be diffed, so surfacing it would just error and steal the Stage.
-              if (filePath && withinDir(filePath, get().sessions[sid]?.cwd)) {
-                if (opensAsDocument(filePath)) get().showEditDoc(filePath, sid)
+              const cwd = get().sessions[sid]?.cwd
+              if (filePath && cwd && withinDir(filePath, cwd)) {
+                // A page is something to look at: it lands in Preview, which serves its own images and
+                // scripts (the Stage's document frame admits only the one file). While a dev server is
+                // live, its own reload already shows the edit, so a static copy must not replace it.
+                const isPage = resolveDocFormat(filePath) === 'html'
+                if (isPage && !hasLiveDevPreview(get().editors[sid])) {
+                  const relPath = filePath.slice(cwd.replace(/\/+$/, '').length + 1)
+                  editPreviewSessions.add(sid)
+                  window.koda.previewRestart(sid, { kind: 'static', relPath }).catch(() => {
+                    editPreviewSessions.delete(sid)
+                    get().showEditDoc(filePath, sid)
+                  })
+                } else if (opensAsDocument(filePath) && !isPage) get().showEditDoc(filePath, sid)
                 else get().showEditDiff(filePath, sid)
               }
             }
@@ -2419,8 +2386,8 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
               },
             }
           })
-          // 'auto' billing: a 'rejected' window means the plan limit is hit (the engine guide confirms it
-          // lands at the END of the crossing turn, so the NEXT turn is blocked → switch forward). Raise
+          // 'auto' billing: only a subscription-wide rejection can trigger account-wide API fallback.
+          // A model-specific rejection leaves the other models on the plan. Raise
           // the one-time "continue on your API key?" banner. We re-fetch live billing state rather than
           // trust the mirrored `apiActive` — that only refreshes on settings broadcasts, so after a prior
           // window's fallback EXPIRED in main, a stale `true` here would wrongly suppress the next prompt.
@@ -2429,6 +2396,7 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
             !replayingSessions.has(sid) && // a replayed historical 'rejected' isn't live news — don't pop the banner
             engineCapabilities(rlEngine).apiKeyFallback && // only an engine with a Koda-held key to switch forward onto
             get().billingMode === 'auto' &&
+            isSubscriptionWideWindow(e.info.rateLimitType) &&
             e.info.status === 'rejected' &&
             !get().billingFallbackPrompt &&
             !fallbackPromptedFor.has(resetsAt)
@@ -3390,57 +3358,6 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
       })
     },
 
-    sendFaceTurn: async ({ text }) => {
-      const msg = text.trim()
-      if (!msg) return null
-      const { faceDir, miniApps } = get()
-      const app = faceDir ? miniApps.find((a) => a.dir === faceDir) : undefined
-      if (!app) return null
-      // Every face turn lands in the APP'S OWN summon thread (mini-apps-plan's summon-thread model),
-      // remembered per app dir — never in whichever conversation happens to be active, which dropped an
-      // app question into the middle of an unrelated chat (dogfood 07-30). A thread whose session is
-      // gone just earns the app a fresh one: files are the durable memory, sessions are disposable.
-      // With day threads on (the default), that thread is scoped to the local day and named for it.
-      const daySessions = await window.koda
-        .getSettings()
-        .then((s) => s.appDaySessions)
-        .catch(() => true) // a failed read must not silently revert to forever-threads
-      const now = new Date()
-      const day = daySessions ? faceDayKey(now) : null
-      const dayLabel = daySessions ? faceDayLabel(app.name, now) : null
-      let id = appSummonThread(localStorage, app.dir, day)
-      if (id && !get().sessions[id]) id = null
-      // Cross-head adoption: the phone keeps its OWN thread map, so a day thread it opened this
-      // morning is invisible here except by its (deterministic) name. Join it instead of opening a
-      // second thread for the same day. A window only ever holds its own project's sessions, so the
-      // label is already project-scoped, and the app name inside it scopes it to this app.
-      if (!id && dayLabel) {
-        const { sessions, order } = get()
-        id = order.find((sid) => sessions[sid]?.label === dayLabel) ?? null
-      }
-      if (id && get().sessions[id].busy) return null // the app's thread is mid-turn — summon says try again
-      if (!id) {
-        await get().startSession() // creates + activates the fresh thread
-        id = get().activeId
-        if (!id) return null
-        // userNamed, so the first-prompt auto-titler can't rename the day to whatever got logged first.
-        if (dayLabel) get().renameSession(id, dayLabel)
-      } else {
-        get().selectSession(id) // front the thread so the workshop flip shows the turn in progress
-      }
-      rememberAppSummonThread(localStorage, app.dir, id, day)
-      const rel =
-        app.dir.startsWith(app.projectPath + '/') ? app.dir.slice(app.projectPath.length + 1) : app.dir
-      // Grounding + RUN-mode framing live in the shared faceTurnText (see its doc comment) — the
-      // turn says WHICH app the user is inside, that the app exists (operate, don't shape), and that
-      // the closing message renders inside the app. The transcript shows a compact ✦-prefixed line.
-      await dispatchTurn(id, {
-        sentText: faceTurnText(app.name, rel, msg),
-        displayItem: { kind: 'user', text: `✦ ${app.name} — ${msg}` },
-      })
-      return id
-    },
-
     sendGuardrailAuthoring: async ({ kind, description }) => {
       const { activeId, sessions } = get()
       const id = activeId
@@ -3869,20 +3786,6 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
     setProjectPath: (projectPath) => set({ projectPath }),
 
     setIntakePending: (intakePending) => set({ intakePending }),
-
-    setPendingFaceDir: (pendingFaceDir) => set({ pendingFaceDir }),
-
-    refreshMiniApps: async () => {
-      try {
-        set({ miniApps: await window.koda.miniAppsList() })
-      } catch {
-        // the list is a convenience — a failed fetch just means no rail/toggle this round
-      }
-    },
-
-    openFace: (faceDir) => set({ faceDir, faceView: 'app' }),
-
-    setFaceView: (faceView) => set({ faceView }),
 
     maybeOfferIntake: async ({ hasSessions }) => {
       const path = get().projectPath
@@ -4322,37 +4225,45 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
       set((state) => {
         const ed = state.editors[sessionId] ?? EMPTY_EDITOR
         const existing = ed.surfaces.find((s) => s.path === path)
-        const surfaces = existing
-          ? ed.surfaces.map((s) =>
-              s.path === path
-                ? {
-                    ...s,
-                    view: 'diff' as const,
-                    rev: s.rev + 1,
-                    sessionId,
-                    diffSource: { kind: 'session' as const, sessionId },
-                  }
-                : s,
-            )
-          : addSurface(ed, {
-              path,
-              title: basename(path),
-              view: 'diff' as const,
-              rev: 0,
-              sessionId,
-              diffSource: { kind: 'session', sessionId },
-            })
+        const livePreview = ed.surfaces.some((s) => s.kind === 'preview' && s.live)
+        const surfaces = (
+          existing
+            ? ed.surfaces.map((s) =>
+                s.path === path
+                  ? {
+                      ...s,
+                      view: 'diff' as const,
+                      rev: s.rev + 1,
+                      sessionId,
+                      diffSource: { kind: 'session' as const, sessionId },
+                    }
+                  : s,
+              )
+            : addSurface(ed, {
+                path,
+                title: basename(path),
+                view: 'diff' as const,
+                rev: 0,
+                sessionId,
+                diffSource: { kind: 'session', sessionId },
+              })
+        ).map((s) =>
+          // A static page has no dev server to hot-reload it, so an edit to its script, style, or art
+          // reloads the frame. A dev-server preview is left to its own reload, which keeps app state.
+          s.kind === 'preview' && s.live && !isDevServerUrl(s.previewUrl) ? { ...s, rev: s.rev + 1 } : s,
+        )
         return withEditor(state.editors, sessionId, {
           ...ed,
           surfaces,
           // Auto-follow: the just-edited file joins the strip as a tab and gets SELECTED, so the user
           // watches the change land while everything they already had open stays open — unless the
           // stage is HELD (pinned, or a live surface is on stage: soft pin). Held, the tab still appears
-          // and its rev still bumps; only the selection is withheld.
+          // and its rev still bumps; only the selection is withheld. With a live Preview in the strip,
+          // the running result is what comes forward instead of the source; the diff tab is one click away.
           // `...ed` keeps any explicit hide: agent edits fire constantly, so a stage the user closed by
           // hand stays closed. A stage the user never touched follows its tabs, so the first edit of a
           // fresh chat does bring it up.
-          activeSurfaceId: stageHeld(ed) ? ed.activeSurfaceId : path,
+          activeSurfaceId: stageHeld(ed) ? ed.activeSurfaceId : livePreview ? PREVIEW_SURFACE_ID : path,
         })
       }),
 
@@ -4448,10 +4359,11 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
 
     openPreview: (url, opts) => {
       const pushedBy = opts?.sessionId
-      const background = isBackgroundPush(pushedBy)
+      const followEdit = !!opts?.followEdit
+      const background = !followEdit && isBackgroundPush(pushedBy)
       // A pushed preview is something to come and look at, so its row lights up. A delegate launch is
       // not (followDelegation leaves the mark alone): nothing there is waiting on the user.
-      if (isBackgroundPush(pushedBy)) patchSession(pushedBy, (s) => (s.attention ? s : { ...s, attention: true }))
+      if (background) patchSession(pushedBy, (s) => (s.attention ? s : { ...s, attention: true }))
       set((state) => {
         // The preview belongs to the session that TRIGGERED it (opts.sessionId on an agent push), not
         // whichever tab is focused when the push lands — a window can host several sessions. A user
@@ -4478,14 +4390,14 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
         // A preview pushed by the session already in front respects its pin. A background push is an
         // explicit handoff: the preview is staged in front in its own session, even if that session's
         // old Stage state was pinned or hidden, and waits there. User opens always take the Stage.
-        const takeStage = background || !(opts?.respectPin && ed.pinned)
+        const takeStage = followEdit ? !stageHeld(ed) : background || !(opts?.respectPin && ed.pinned)
         const isActive = key === editorKey(state)
         return withEditor(state.editors, key, {
           ...ed,
           surfaces,
           activeSurfaceId: takeStage ? PREVIEW_SURFACE_ID : ed.activeSurfaceId,
           pinned: background ? false : ed.pinned,
-          ...(isActive || background ? { stageShown: undefined } : {}),
+          ...(!followEdit && (isActive || background) ? { stageShown: undefined } : {}),
         })
       })
     },
@@ -5052,6 +4964,24 @@ function legacyKeptDocsInOrder(
     ...ordered.map((session) => session.keptDocs ?? []),
     ...archived.map((session) => session.keptDocs ?? []),
   )
+}
+
+/** Sessions whose next `preview:show` push answers their own page edit rather than a deliberate
+ *  handoff. Set just before the edit's preview request and consumed by the push listener. */
+const editPreviewSessions = new Set<string>()
+
+/** True once per marked session: the push about to land follows an edit (see `openPreview`). */
+export function takeEditPreview(sessionId: string): boolean {
+  return editPreviewSessions.delete(sessionId)
+}
+
+/** A dev server answers on http(s); Koda's own static preview is served over `koda-preview://`. */
+function isDevServerUrl(url: string | undefined): boolean {
+  return !!url && /^https?:/i.test(url)
+}
+
+function hasLiveDevPreview(ed: EditorState | undefined): boolean {
+  return !!ed?.surfaces.some((s) => s.kind === 'preview' && s.live && isDevServerUrl(s.previewUrl))
 }
 
 /** Is `filePath` inside `dir`? Both are absolute POSIX paths (Edit tools pass absolute file_path).

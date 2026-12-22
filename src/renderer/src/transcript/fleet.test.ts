@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
+  fleetHeadline,
+  fleetTokenLine,
   fleetLead,
   fleetMemberStates,
   fleetStatus,
@@ -178,5 +180,23 @@ describe('agent roster presentation', () => {
       live: false,
     })
     expect(fleetStatus(summary)).toBe('status unknown')
+  })
+})
+
+describe('agents page summary', () => {
+  it('drops zero parts and says nothing ran when the fleet is empty', () => {
+    expect(fleetHeadline([])).toBe('No agents yet')
+    expect(fleetHeadline([agent({ status: 'running' }), agent(), agent()])).toBe('1 working \u00b7 2 done')
+  })
+
+  it('names failed and stopped agents only when there are some', () => {
+    expect(fleetHeadline([agent({ isError: true }), agent({ status: 'interrupted' })])).toBe('1 failed \u00b7 1 stopped')
+  })
+
+  it('totals tokens across the agents and omits the line at zero', () => {
+    expect(fleetTokenLine([agent()])).toBeNull()
+    expect(fleetTokenLine([agent({ usage: { totalTokens: 30000 } }), agent({ usage: { totalTokens: 1200 } })])).toBe(
+      '31.2k tokens across 2 agents',
+    )
   })
 })

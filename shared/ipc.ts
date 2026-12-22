@@ -8,8 +8,8 @@ import { z } from 'zod'
  * banners: the engine adapter's normalized event vocabulary (THE portability
  * boundary — see architecture/engine-adapter-and-output-view.md), the approval
  * gate, dual-git (safety + user), project files, terminal, remote control, and
- * settings, among others. Not every subsystem has a banner yet — preview and
- * mini apps carry schemas here without one.
+ * settings, among others. Not every subsystem has a banner yet — preview
+ * carries schemas here without one.
  *
  * Adding a call means touching four layers in step: a name in
  * `shared/channels.ts`, schemas/types here, a handler in `src/main/ipc.ts`, and
@@ -285,7 +285,10 @@ export const ToolProgressSchema = z.object({
   type: z.literal('ToolProgress'),
   sessionId: z.string(),
   id: z.string(),
+  // Empty on a timing-only heartbeat. Keep the wire compatible with clients that only append output.
   output: z.string(),
+  elapsedSeconds: z.number().nonnegative().optional(),
+  parentToolUseId: z.string().optional(),
 })
 
 /** The engine's current turn plan, normalized into the same statuses as Koda's task list. */
@@ -373,6 +376,18 @@ export const UsageHistoryDaySchema = z.object({
   byEngine: z.record(z.string(), z.number()).optional(),
 })
 export type UsageHistoryDay = z.infer<typeof UsageHistoryDaySchema>
+
+export const ApiSpendSchema = z.object({
+  costUsd: z.number().nonnegative().nullable(),
+  unpricedTokens: z.number().nonnegative(),
+})
+export type ApiSpend = z.infer<typeof ApiSpendSchema>
+
+export const ApiUsageSnapshotSchema = z.object({
+  active: z.array(EngineIdSchema),
+  today: z.partialRecord(EngineIdSchema, ApiSpendSchema),
+})
+export type ApiUsageSnapshot = z.infer<typeof ApiUsageSnapshotSchema>
 
 // ── Whole-subscription usage scan (usage-wave U1–U3) ─────────────────────────────
 // The scan reads the engine CLIs' own on-disk transcripts, so these buckets cover activity inside
@@ -615,7 +630,7 @@ export const WorkflowObservationEndedSchema = z.object({
 // coarse status band. Since ~2026-07 (verified 07-22 vs 2.1.205) the event also
 // carries a precise `utilization`, and the server may report only windows near
 // their cap — a quiet window is simply absent. All fields are pass-through DISPLAY
-// ONLY (no Koda subsystem branches on `rateLimitType` for behavior).
+// ONLY, except the explicit subscription-wide billing-fallback classification in rate-limits.ts.
 export const RateLimitInfoSchema = z.object({
   /** 'five_hour' | 'weekly' | 'seven_day' (engine vocabulary; rendered to a human label). */
   rateLimitType: z.string(),
@@ -1178,16 +1193,13 @@ export type RemoteUserTurnLive = z.infer<typeof RemoteUserTurnLiveSchema>
 // ── Engine adapter: renderer→main commands ───────────────────────────────────
 
 export const StartSessionRequestSchema = z.object({
-  /** Project working directory; defaults to the engine's launch cwd if omitted. */
-  cwd: z.string().optional(),
   /** Spawn under this exact session id (a restart, a posture respawn, or the phone's chosen id).
    *  Omitted ⇒ a fresh id is minted. Whether the engine REATTACHES its conversation is `resumeCursor`'s
    *  job, not this field's. */
   sessionId: z.string().optional(),
   /** The driver-owned resume blob this session last reported (`ResumeCursorUpdated`), handed straight
    *  back so the engine reattaches its own conversation. Opaque here; the owning driver validates it and
-   *  starts clean if it can't. Absent ⇒ a fresh conversation. Pair with the same `cwd` the session was
-   *  created in (resume is cwd-scoped; spike/resume). */
+   *  starts clean if it can't. Main resolves this session's workspace from its own record. */
   resumeCursor: ResumeCursorSchema.optional(),
   /** Start in plan mode (--permission-mode plan): the agent researches read-only and presents a
    *  plan via ExitPlanMode before it's allowed to build. Approving the plan transitions the same
@@ -1672,11 +1684,6 @@ export const KodaSettingsSchema = z.object({
    *  for dogfooding — it opens a LAN port, the opposite of the shipped "no inbound port" design, which
    *  Phase 1 replaces with outbound polling. Persisted so an enabled server auto-starts on boot. */
   remoteEnabled: z.boolean(),
-  /** Whether a mini app's ask-or-fix line starts a FRESH conversation each calendar day (named for
-   *  that day) instead of one ever-growing thread per app. Default-ON: a day thread is what makes an
-   *  app's history browsable by date, and it keeps every turn from re-reading weeks of unrelated
-   *  logging. Off restores the single forever-thread per app. Read live by both heads at dispatch. */
-  appDaySessions: z.boolean(),
   /** Whether finishing may invoke one proportional fresh-review pass for work whose risk or visible
    *  quality bar earns the extra usage. Default-OFF; explicit review requests still work either way.
    *  Read at spawn (it gates a pack rule), so a change applies to the next session. */
@@ -3545,101 +3552,12 @@ export const DataIntegritySchema = z.object({
 })
 export type DataIntegrity = z.infer<typeof DataIntegritySchema>
 
-/** project:delete — move a project's folder to the Trash after stopping + deregistering its mini
- *  apps. The renderer can only name paths it learned from project:getRecents / miniApps:list. */
+/** project:delete — move a project's folder to the Trash. The renderer can only name paths it
+ *  learned from project:getRecents. */
 export const ProjectDeleteRequestSchema = z.object({ path: z.string().min(1) })
 export type ProjectDeleteRequest = z.infer<typeof ProjectDeleteRequestSchema>
 export const ProjectDeleteResultSchema = z.object({})
 export type ProjectDeleteResult = z.infer<typeof ProjectDeleteResultSchema>
-
-/** miniApps:list — every registered mini app (all projects) + live supervisor state, for the launcher
- *  rail and the face view. Doubles as the renderer's feature gate: flag off ⇒ always [] ⇒ no rail,
- *  no App/Workshop toggle. `dir` is the app's identity (what miniApps:start takes back). */
-/** The app's design tokens from its manifest (`koda-app.json` → `theme`) — CSS color values plus an
- *  optional font-family, any subset. Koda's overlay chrome on the face (summon pill, reply bubble,
- *  question chips) wears these so its floating pieces read as part of the app, not foreign chrome.
- *  Values are style-object CSS values, capped so a manifest can't smuggle novels into every window. */
-export const MiniAppThemeSchema = z.object({
-  accent: z.string().max(120).optional(),
-  surface: z.string().max(120).optional(),
-  text: z.string().max(120).optional(),
-  border: z.string().max(120).optional(),
-  font: z.string().max(200).optional(),
-})
-export type MiniAppTheme = z.infer<typeof MiniAppThemeSchema>
-
-export const MiniAppInfoSchema = z.object({
-  dir: z.string(),
-  projectPath: z.string(),
-  name: z.string(),
-  state: z.enum(['starting', 'running', 'stopped', 'crashed']),
-  url: z.string().optional(),
-  /** Manifest icon inlined as a data URL; absent ⇒ monogram fallback. */
-  iconDataUrl: z.string().optional(),
-  /** Manifest theme tokens; absent ⇒ Koda's own tokens (the default chrome look). */
-  theme: MiniAppThemeSchema.optional(),
-})
-export type MiniAppInfo = z.infer<typeof MiniAppInfoSchema>
-export const MiniAppListSchema = z.array(MiniAppInfoSchema)
-
-/** The ask-or-fix line's turn wrapper, shared by the desktop summon and the phone summon so the
- *  grounding never drifts between heads. RUN-mode framing (dogfood 08-03): a face turn lands in a
- *  fresh summon thread with no conversational context, and without this framing the pack's app-ask
- *  rule pattern-matched it and re-entered the recipe's shaping gate — clarifying questions plus an
- *  essay, in a side session the user never reads. So the wrapper must carry: the app already exists
- *  (operate, don't shape), data entries are recorded immediately with stated assumptions (the user's
- *  action carries meaning — they log what counts), and the closing message renders INSIDE the app,
- *  so it stays to a sentence or two. */
-export function faceTurnText(appName: string, rel: string, msg: string): string {
-  return (
-    `I'm using the running "${appName}" mini app (its code and data live in \`${rel}\`): ${msg}\n\n` +
-    `(Sent from the app's ask-or-fix line while looking at the app itself. This app already exists ` +
-    `and I'm in the middle of using it — never re-enter shaping, invoke the create-mini-app skill, ` +
-    `or propose a plan for this message; do the smallest thing that handles it. If it's data to ` +
-    `record, write it through the app's own data contract — see its DATA.md and schema, never a ` +
-    `side note — and record it immediately: my action carries meaning (I log what counts), so ` +
-    `default to the reading that makes my action sensible and state any assumption you made in ` +
-    `your reply rather than asking first. If it reports a problem or asks for a change to the app, ` +
-    `edit the app's code in \`${rel}\`. My app view reloads automatically when your turn finishes, ` +
-    `and your final message is shown to me INSIDE the app — one or two plain sentences, no headers ` +
-    `or lists. Ask a question only if you truly can't proceed; every question pulls me out of the app.)`
-  )
-}
-
-/** miniApps:start — start (or join) a REGISTERED app under the supervisor; resolves once it serves.
- *  Main validates `dir` against the registry — the renderer can only start apps the agent installed. */
-export const MiniAppStartRequestSchema = z.object({ dir: z.string().min(1) })
-export type MiniAppStartRequest = z.infer<typeof MiniAppStartRequestSchema>
-export const MiniAppStartResultSchema = z.object({ url: z.string() })
-export type MiniAppStartResult = z.infer<typeof MiniAppStartResultSchema>
-
-/** miniApps:front — the app's project is already open in another window; surface that window and flip
- *  it to this app's face. `dir` is the app folder (which face to front); `projectPath` addresses the
- *  window. Both come from the launcher list, so they're already registry-validated. */
-export const MiniAppFrontRequestSchema = z.object({
-  dir: z.string().min(1),
-  projectPath: z.string().min(1),
-})
-export type MiniAppFrontRequest = z.infer<typeof MiniAppFrontRequestSchema>
-
-/** miniApps:bridgeInfo — per-app Lane B bridge state for the Settings toggle: whether the app may
- *  use the owner's API key (default off) and what its calls have cost so far. [] when the flag is
- *  off. Spend is an estimate from recorded token counts, for visibility, not billing. */
-export const MiniAppBridgeInfoSchema = z.object({
-  dir: z.string(),
-  name: z.string(),
-  consent: z.boolean(),
-  spend: z.object({ inputTokens: z.number(), outputTokens: z.number(), usd: z.number() }),
-})
-export type MiniAppBridgeInfo = z.infer<typeof MiniAppBridgeInfoSchema>
-export const MiniAppBridgeListSchema = z.array(MiniAppBridgeInfoSchema)
-
-/** miniApps:setBridgeConsent — the owner's explicit, per-app allow/revoke. */
-export const MiniAppBridgeConsentRequestSchema = z.object({
-  dir: z.string().min(1),
-  allowed: z.boolean(),
-})
-export type MiniAppBridgeConsentRequest = z.infer<typeof MiniAppBridgeConsentRequestSchema>
 
 /** The shape exposed on `window.koda` — implemented in preload, consumed in the renderer. */
 export type FileMenuCommand = 'newDocument' | 'newFolder' | 'importFiles' | 'filesImported' | 'exportPdf'
@@ -3860,23 +3778,8 @@ export interface KodaApi {
   getDataIntegrity: () => Promise<DataIntegrity>
   /** A native File-menu action for this project window. */
   onFileMenuCommand: (listener: (command: FileMenuCommand) => void) => () => void
-  /** Delete a project (ProjectHome only): stop its apps, move the folder to the Trash, drop recents. */
+  /** Delete a project (ProjectHome only): move the folder to the Trash, drop recents. */
   deleteProject: (args: ProjectDeleteRequest) => Promise<ProjectDeleteResult>
-  // Mini apps (the face — seam ③, flag-gated in main).
-  /** Registered mini apps + live state; [] when the mini-apps flag is off. */
-  miniAppsList: () => Promise<MiniAppInfo[]>
-  /** Start (or join) a registered mini app under the supervisor; resolves once it's serving. */
-  miniAppsStart: (args: MiniAppStartRequest) => Promise<MiniAppStartResult>
-  /** Subscribe to registry/run-state changes (re-fetch the list on fire); returns an unsubscribe fn. */
-  onMiniAppsChanged: (listener: () => void) => () => void
-  /** Surface the window already showing this app and flip it to the app's face (already-open path). */
-  miniAppsFront: (args: MiniAppFrontRequest) => Promise<void>
-  /** main→renderer: front this window's app face for `dir` (the already-open handoff). Unsubscribe fn. */
-  onFrontFace: (listener: (dir: string) => void) => () => void
-  /** Per-app API-key consent + spend for the Settings toggle; [] when the flag is off. */
-  miniAppsBridgeInfo: () => Promise<MiniAppBridgeInfo[]>
-  /** Allow or revoke one app's use of the owner's API key. */
-  miniAppsSetBridgeConsent: (args: MiniAppBridgeConsentRequest) => Promise<void>
   // Approval gate ("Ask me" mode).
   /** Subscribe to tool-approval requests; returns an unsubscribe fn. */
   onApprovalRequest: (listener: (req: ApprovalRequest) => void) => () => void
@@ -4070,6 +3973,7 @@ export interface KodaApi {
   getBillingState: () => Promise<BillingState>
   /** Recent daily usage rollups (newest first) for the Usage view's History section. */
   getUsageHistory: () => Promise<UsageHistoryDay[]>
+  getApiUsage: () => Promise<ApiUsageSnapshot>
   /** Whole-subscription scan: priced hour×model×origin buckets + coverage + rate provenance. */
   getUsageScanSummary: () => Promise<UsageScanSummary>
   /** Validate + store an API key (encrypted) and switch to API billing. `ok:false` carries why. */

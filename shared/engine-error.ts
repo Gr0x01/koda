@@ -108,6 +108,24 @@ export function friendlyEngineError(
       action: 'signin',
     }
 
+  if (m.includes('api key is not scoped to a workspace') || m.includes('anthropic-workspace-id'))
+    return {
+      tone: 'billing',
+      title: 'Your API key needs a workspace',
+      detail: 'Replace it with a workspace-scoped Anthropic API key in Settings.',
+      retryable: false,
+      action: 'settings',
+    }
+
+  if (m.includes('you have reached your specified api usage limits'))
+    return {
+      tone: 'billing',
+      title: 'Your API spending limit was reached',
+      detail: 'Switch back to your subscription or review your API spending limit.',
+      retryable: false,
+      action: 'settings',
+    }
+
   if (/credit balance|insufficient|billing|payment|out of credit/.test(m))
     return {
       tone: 'billing',

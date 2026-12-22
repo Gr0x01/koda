@@ -126,7 +126,7 @@ describe('effective session capabilities', () => {
   })
 
   it('recognizes every Koda-managed playbook namespace', () => {
-    for (const name of ['koda:memory', 'koda-staging:create-mini-app', 'koda-skills:canvas-design']) {
+    for (const name of ['koda:memory', 'koda-skills:canvas-design']) {
       const snapshot = buildSessionCapabilitySnapshot({
         engine: 'claude',
         cwd: '/project',

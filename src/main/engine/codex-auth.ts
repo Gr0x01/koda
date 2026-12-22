@@ -17,7 +17,7 @@ import { IpcChannels } from '@shared/channels'
 import type { CodexAuthStatus, CodexLoginProgress, CodexModel } from '@shared/ipc'
 import { resolveEnginePath } from './binary'
 import { buildEngineEnv } from './env'
-import { ensureCodexAuthSeed, writeBackCodexAuth } from './codex-home'
+import { ensureCodexHomeDir } from './codex-home'
 import { log } from '../logger'
 
 /** An OpenAI auth mode (codex `AuthMode`). 'chatgpt' = an active ChatGPT subscription. */
@@ -44,9 +44,8 @@ async function probe<T>(
     return null
   }
 
-  // The probe reads Codex's isolated home (buildEngineEnv sets CODEX_HOME); seed it first so a
-  // signed-in user isn't reported signed-out before their first session installs the plugin.
-  ensureCodexAuthSeed()
+  // The probe reads Codex's isolated home (buildEngineEnv sets CODEX_HOME), which must exist first.
+  ensureCodexHomeDir()
 
   return new Promise<T | null>((resolve) => {
     const child = spawn(
@@ -215,7 +214,7 @@ export function startCodexLogin(onCompleted?: () => void): { ok: boolean; reason
   codexLastErr = ''
 
   // `codex login` writes into the isolated home (buildEngineEnv sets CODEX_HOME); ensure it exists.
-  ensureCodexAuthSeed()
+  ensureCodexHomeDir()
 
   let child: ChildProcess
   try {
@@ -261,7 +260,6 @@ export function startCodexLogin(onCompleted?: () => void): { ok: boolean; reason
     cleanupCodexLogin()
     if (wasAborting || signal) return // cancel/timeout already broadcast their own state
     if (code === 0) {
-      writeBackCodexAuth() // the user just minted this credential; keep their standalone ~/.codex on it
       broadcastLogin({ state: 'verifying' })
       try {
         const status = await getCodexAuthStatus()

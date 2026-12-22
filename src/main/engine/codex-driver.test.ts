@@ -32,6 +32,9 @@ class FakeCodexProcess extends EventEmitter {
   models: Array<{ id: string; isDefault?: boolean }> = [{ id: 'gpt-5.5', isDefault: true }]
   /** Methods the engine should ANSWER with a JSON-RPC error — how a gone thread actually reads. */
   failMethods = new Set<string>()
+  turnId = 'parent-turn'
+  accountType = 'chatgpt'
+  threadModel = 'gpt-5.5'
   /** Methods whose request kills the transport before any response — distinct from an RPC error. */
   closeOnMethods = new Set<string>()
   /** A full MCP read can block behind unrelated resources/templates; the driver must never request it. */
@@ -79,11 +82,11 @@ class FakeCodexProcess extends EventEmitter {
           request.method === 'model/list'
             ? { data: this.models }
             : request.method === 'thread/start'
-              ? { thread: { id: 'parent-thread' }, model: 'gpt-5.5' }
+              ? { thread: { id: 'parent-thread' }, model: this.threadModel }
               : request.method === 'thread/resume'
-                ? { thread: { id: String(request.params?.threadId ?? 'parent-thread') }, model: 'gpt-5.5' }
+                ? { thread: { id: String(request.params?.threadId ?? 'parent-thread') }, model: this.threadModel }
               : request.method === 'turn/start'
-                ? { turn: { id: 'parent-turn' } }
+                ? { turn: { id: this.turnId } }
                 : request.method === 'skills/list'
                   ? {
                       data: [{
@@ -96,7 +99,9 @@ class FakeCodexProcess extends EventEmitter {
                     ? { data: this.mcpServersByCall[this.mcpStatusCalls++] ?? this.mcpServers }
                 : request.method === 'account/rateLimits/read'
                   ? { rateLimits: {} }
-                  : {}
+                  : request.method === 'account/read'
+                    ? { account: { type: this.accountType } }
+                    : {}
         queueMicrotask(() => this.stdout.write(`${JSON.stringify({ id: request.id, result })}\n`))
       } else if (request.id !== undefined) {
         this.responses.push(request as { id: number; result?: unknown; error?: unknown })
@@ -124,9 +129,11 @@ function notifyTokenUsage(
   threadId: string,
   totalTokens: number,
   lastWeightedTokens = 1_000,
+  turnId?: string,
 ): void {
   child.notify('thread/tokenUsage/updated', {
     threadId,
+    turnId,
     tokenUsage: {
       total: {
         totalTokens,
@@ -343,7 +350,148 @@ describe('Codex process configuration', () => {
   })
 })
 
+describe('Codex API usage', () => {
+  it.each(['apiKey', 'chatgpt'])('accounts for new token usage on a resumed %s thread', async (accountType) => {
+    const child = new FakeCodexProcess()
+    child.accountType = accountType
+    child.threadModel = 'gpt-6.2-sol'
+    spawnMock.mockReturnValue(child)
+    const events: EngineEvent[] = []
+    const onApiUsage = vi.fn()
+    const session = startCodexSession((event) => events.push(event), {
+      sessionId: 'codex-api-usage',
+      cwd: '/tmp/project',
+      binaryPath: '/fake/codex',
+      decide: async () => ({ kind: 'allow' }),
+      resumeCursor: codexResumeCursor('parent-thread', 3),
+      onApiUsage,
+    })
+    await vi.waitFor(() => expect(events.some((event) => event.type === 'SessionStarted')).toBe(true))
+
+    notifyTokenUsage(child, 'parent-thread', 90_000, 1_000, 'turn-3')
+    child.notify('turn/started', { threadId: 'parent-thread', turn: { id: 'turn-4' } })
+    notifyTokenUsage(child, 'parent-thread', 90_000, 1_000, 'turn-4') // Rate limits can repeat prior usage.
+    notifyTokenUsage(child, 'parent-thread', 92_000, 2_000, 'turn-4')
+    notifyTokenUsage(child, 'parent-thread', 92_000, 2_000, 'turn-4')
+    child.notify('turn/completed', { threadId: 'parent-thread', turn: { id: 'turn-4', status: 'completed' } })
+    child.notify('thread/tokenUsage/updated', {
+      threadId: 'parent-thread',
+      turnId: 'turn-4',
+      tokenUsage: {
+        total: { inputTokens: 95_000, cachedInputTokens: 500, cacheWriteInputTokens: 1_000, outputTokens: 200 },
+        last: { inputTokens: 3_000, cachedInputTokens: 500, cacheWriteInputTokens: 1_000, outputTokens: 200 },
+      },
+    })
+    notifyTokenUsage(child, 'child-thread', 800, 800, 'child-turn')
+
+    if (accountType === 'apiKey') {
+      expect(onApiUsage.mock.calls.map(([usage]) => usage)).toMatchObject([
+        { model: 'gpt-6.2-sol', inputTokens: 2_000 },
+        {
+          model: 'gpt-6.2-sol',
+          inputTokens: 1_500,
+          cacheReadTokens: 500,
+          cacheCreationTokens: 1_000,
+          outputTokens: 200,
+        },
+        { model: '', inputTokens: 800 },
+      ])
+    } else {
+      expect(onApiUsage).not.toHaveBeenCalled()
+    }
+    await session.dispose()
+  })
+})
+
 describe('Codex turn lifetime', () => {
+  it('does not resurrect a completed turn from late native packets or its delayed start acknowledgement', async () => {
+    const child = new FakeCodexProcess()
+    spawnMock.mockReturnValue(child)
+    const events: EngineEvent[] = []
+    const session = startCodexSession((event) => events.push(event), {
+      sessionId: 'late-turn-packets',
+      cwd: '/tmp/project',
+      binaryPath: '/fake/codex',
+      decide: async () => ({ kind: 'allow' }),
+    })
+    try {
+      await vi.waitFor(() => expect(events.some((event) => event.type === 'SessionStarted')).toBe(true))
+      session.sendTurn('first turn')
+      // Complete before the turn/start response microtask; its late acknowledgement must not
+      // reinstall the completed turn as the interrupt target.
+      child.notify('turn/completed', {
+        threadId: 'parent-thread', turn: { id: 'parent-turn', status: 'completed' },
+      })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      const completedAt = events.length
+      child.notify('item/reasoning/textDelta', {
+        threadId: 'parent-thread', turnId: 'parent-turn', delta: 'late thought',
+      })
+      child.notify('item/agentMessage/delta', {
+        threadId: 'parent-thread', turnId: 'parent-turn', delta: 'late prose',
+      })
+      child.notify('turn/started', {
+        threadId: 'parent-thread', turn: { id: 'parent-turn' },
+      })
+      child.notify('turn/completed', {
+        threadId: 'parent-thread', turn: { id: 'parent-turn', status: 'completed' },
+      })
+      session.interrupt()
+      expect(events.slice(completedAt).some((event) =>
+        ['ThinkingDelta', 'AssistantDelta', 'TurnComplete'].includes(event.type),
+      )).toBe(false)
+      expect(child.requests.some((request) => request.method === 'turn/interrupt')).toBe(false)
+      child.notify('item/completed', {
+        threadId: 'parent-thread', turnId: 'parent-turn',
+        item: { type: 'commandExecution', id: 'late-command', exitCode: 0, aggregatedOutput: 'done' },
+      })
+      expect(events.at(-1)).toMatchObject({ type: 'ToolResult', output: 'done' })
+      notifyTokenUsage(child, 'parent-thread', 42_000)
+
+      child.turnId = 'next-turn'
+      session.sendTurn('follow-up')
+      child.notify('item/agentMessage/delta', {
+        threadId: 'parent-thread', turnId: 'next-turn', delta: 'new response',
+      })
+      expect(events.at(-1)).toMatchObject({ type: 'AssistantDelta', text: 'new response' })
+    } finally {
+      await session.dispose()
+    }
+  })
+
+  it('keeps main admission open after completion when old text arrives late', async () => {
+    const { EngineSessionManager } = await import('./sessions')
+    const manager = new EngineSessionManager()
+    const runtime = manager as unknown as {
+      sessions: Map<string, ReturnType<typeof startCodexSession>>
+      forward: (event: EngineEvent) => unknown
+    }
+    const child = new FakeCodexProcess()
+    spawnMock.mockReturnValue(child)
+    const session = startCodexSession((event) => { runtime.forward(event) }, {
+      sessionId: 'late-completed-turn',
+      cwd: '/tmp/project',
+      binaryPath: '/fake/codex',
+      decide: async () => ({ kind: 'allow' }),
+    })
+    runtime.sessions.set(session.id, session)
+    try {
+      await vi.waitFor(() => expect(child.requests.some((request) => request.method === 'thread/start')).toBe(true))
+      await manager.sendTurn(session.id, 'first')
+      child.notify('turn/completed', {
+        threadId: 'parent-thread', turn: { id: 'parent-turn', status: 'completed' },
+      })
+      child.notify('item/agentMessage/delta', {
+        threadId: 'parent-thread', turnId: 'parent-turn', delta: 'late old response',
+      })
+      expect(manager.isWorking(session.id)).toBe(false)
+      child.turnId = 'next-turn'
+      await expect(manager.sendTurn(session.id, 'follow-up')).resolves.toMatchObject({ status: 'accepted' })
+    } finally {
+      await session.dispose()
+    }
+  })
+
   it('leaves long ordinary turns running until Codex completes them', async () => {
     const child = new FakeCodexProcess()
     spawnMock.mockReturnValue(child)
@@ -1271,6 +1419,38 @@ describe('Codex driver: lossless events', () => {
       itemId: 'item-1',
     })
     expect(codexIds({})).toBeUndefined()
+  })
+
+  it('shows web search actions learned at completion and an image viewed by a delegated agent', async () => {
+    const child = new FakeCodexProcess()
+    spawnMock.mockReturnValue(child)
+    const events: EngineEvent[] = []
+    const session = startCodexSession(e => events.push(e), {
+      sessionId: 'codex-tools', cwd: '/tmp/project', binaryPath: '/fake/codex', decide: async () => ({ kind: 'deny' }),
+    })
+    try {
+      await vi.waitFor(() => expect(events.some(e => e.type === 'SessionStarted')).toBe(true))
+      child.notify('item/started', { threadId: 'parent-thread', item: { type: 'webSearch', id: 'search', action: null, query: '' } })
+      child.notify('item/completed', { threadId: 'parent-thread', item: {
+        type: 'webSearch', id: 'search', action: { type: 'search', queries: ['agent events'] },
+        results: [{ title: 'Documentation', snippet: 'private snippet' }],
+      } })
+      child.notify('item/completed', { threadId: 'parent-thread', item: {
+        type: 'subAgentActivity', id: 'launch', kind: 'started', agentThreadId: 'child',
+      } })
+      const image = { type: 'imageView', id: 'image', path: '/tmp/example.png' }
+      child.notify('item/started', { threadId: 'child', item: image })
+      child.notify('item/completed', { threadId: 'child', item: image })
+      await vi.waitFor(() => expect(events.filter(e => e.type === 'ToolResult')).toHaveLength(2))
+      expect(events).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'ToolRequested', id: 'search', name: 'WebSearch' }),
+        expect.objectContaining({ type: 'ToolResult', id: 'search', output: 'agent events\n1 result' }),
+        expect.objectContaining({ type: 'ToolRequested', id: 'image', name: 'ViewImage', input: { path: image.path }, parentToolUseId: 'launch' }),
+        expect.objectContaining({ type: 'ToolResult', id: 'image', parentToolUseId: 'launch', output: '', isError: false }),
+      ]))
+    } finally {
+      await session.dispose()
+    }
   })
 
   it('carries the native notification and ids on every translated event', async () => {

@@ -265,13 +265,6 @@ export function loadPreviewAutoStart(): boolean {
   return typeof v === 'boolean' ? v : true
 }
 
-/** Mini-app day threads — default-on. Both heads read it at face-turn dispatch (the phone gets it in
- *  the launcher payload), so flipping it applies to the very next thing said to an app. */
-export function loadAppDaySessions(): boolean {
-  const v = readSettings().appDaySessions
-  return typeof v === 'boolean' ? v : true
-}
-
 /** Proportional fresh-review pass during finishing. It is opt-in: verification remains automatic, while
  *  a second agent is reserved for work whose risk or visible quality bar warrants the extra usage. Read
  *  at spawn, so flipping it applies to the next session rather than mid-turn. */
@@ -374,22 +367,12 @@ export function loadReplicaEnabled(): boolean {
 /** The Connect tailnet node (Build A of connect-embedded-tailscale.md) — the embedded Tailscale helper
  *  that lets a phone reach this Mac's web surfaces from anywhere. Same dogfood posture as the flags
  *  above: `"connectNode": true` in koda-settings.json or `KODA_CONNECT=1` in dev, default OFF. Gates
- *  the helper spawn, the tailnet route for Preview and app faces, and the Settings row. It rides on top
+ *  the helper spawn, the tailnet route for Preview, and the Settings row. It rides on top
  *  of cloudRelay (control still goes over the relay), so it does nothing without a signed-in account. */
 export function loadConnectNodeEnabled(): boolean {
   return process.env.KODA_CONNECT === '1' || readSettings().connectNode === true
 }
 
-/** Mini-apps make-and-run (the in-progress apps platform; mini-apps-plan.md). ONE gate for the whole
- *  half-built project so normal releases stay shippable while it lands over a couple weeks: it's read
- *  at every *activation seam* — the create-mini-app skill (a staging --plugin-dir wired only when on),
- *  the lifecycle capability's broker tools, and the "turn this into an app" UI entry. The guts (verbs,
- *  component kit, bridge) land freely on main because they're inert until a seam surfaces them. Same
- *  dogfood posture as backup/replica: `"miniAppsEnabled": true` in koda-settings.json or
- *  `KODA_MINI_APPS=1` in dev. Default OFF; flip it (or graduate the pieces) when the project ships. */
-export function loadMiniAppsEnabled(): boolean {
-  return process.env.KODA_MINI_APPS === '1' || readSettings().miniAppsEnabled === true
-}
 
 /** Overnight dream consolidation (dream-plan.md) — a real user setting (Settings → Memory toggle),
  *  default OFF because it spends the user's plan while they're away. Read live by the scheduler in
@@ -483,7 +466,6 @@ export function loadSettings(): KodaSettings {
     billingMode: loadBillingMode(),
     codexBillingMode: loadCodexBillingMode(),
     remoteEnabled: loadRemoteEnabled(),
-    appDaySessions: loadAppDaySessions(),
     critiquePass: loadCritiquePass(),
     suggestVersionMessage: loadSuggestVersionMessage(),
     layout: loadLayout(),
@@ -521,7 +503,6 @@ export function updateSettings(patch: Partial<KodaSettings>): KodaSettings {
   if (patch.usageResetNotify !== undefined) next.usageResetNotify = patch.usageResetNotify
   if (patch.providerStatusNotify !== undefined) next.providerStatusNotify = patch.providerStatusNotify
   if (patch.previewAutoStart !== undefined) next.previewAutoStart = patch.previewAutoStart
-  if (patch.appDaySessions !== undefined) next.appDaySessions = patch.appDaySessions
   if (patch.critiquePass !== undefined) next.critiquePass = patch.critiquePass
   if (patch.suggestVersionMessage !== undefined)
     next.suggestVersionMessage = patch.suggestVersionMessage

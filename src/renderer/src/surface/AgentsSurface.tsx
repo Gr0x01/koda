@@ -154,7 +154,9 @@ function AgentsRoster({
           />
           <span>{summary.live ? 'Live agents' : 'Agent history'}</span>
         </div>
-        <h2 className="min-w-0 max-w-[650px] [overflow-wrap:anywhere] font-display text-[23px] font-semibold leading-[1.13] tracking-[-0.025em] text-text">
+        {/* One line: the chat's title is already on screen, and a wrapped display-size label pushed
+            the agents themselves below the fold. */}
+        <h2 title={sessionLabel} className="min-w-0 truncate font-display text-[17px] font-semibold leading-tight tracking-[-0.02em] text-text">
           {sessionLabel}
         </h2>
         <p className="mt-2 text-[11.5px] text-text-muted">Delegated work stays in launch order.</p>
@@ -219,7 +221,6 @@ function AgentsRoster({
               <WorkflowCard
                 key={candidate.key}
                 item={candidate.entry}
-                presentation="roster"
                 open={openKey === candidate.key}
                 rosterKey={candidate.key}
                 rowId={candidate.rowId}
@@ -229,7 +230,6 @@ function AgentsRoster({
               <SubagentCard
                 key={candidate.key}
                 item={candidate.entry}
-                presentation="roster"
                 open={openKey === candidate.key}
                 rosterKey={candidate.key}
                 rowId={candidate.rowId}

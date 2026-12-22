@@ -6,12 +6,11 @@
  * `~/.codex` would pollute their standalone Codex; an isolated home keeps it untouched. `CODEX_HOME` is
  * set for EVERY Codex spawn at the `buildEngineEnv` chokepoint (env.ts) — login + auth probe + driver —
  * so they all agree on the home. `codexHome()` is the pure path; `ensureCodexHome()` does the one-time
- * setup (seed login, install the plugin) and is fail-soft: skills are additive, a setup failure must
+ * setup (install the plugin) and is fail-soft: skills are additive, a setup failure must
  * never block a session from starting.
  */
 import { execFile, spawn } from 'node:child_process'
-import { chmodSync, cpSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { cpSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { app } from 'electron'
@@ -21,12 +20,10 @@ import {
   BROWSER_VERIFY_SKILL,
   CODEX_PACK_SKILLS,
   DEEP_REVIEW_PLUGIN_NAME,
-  GATED_PACK_SKILLS,
   codexPackMarker,
   deepReviewPluginVersion,
   resolveDeepReviewPlugin,
   resolvePack,
-  resolveStagingPack,
 } from './pack'
 import { readDisabledSet, skillKey } from '../guardrails-config'
 import { canonicalSkillName, projectSkillCollisionNames, projectSkillDescriptors } from '../project-skills'
@@ -35,7 +32,7 @@ import { log } from '../logger'
 const execFileP = promisify(execFile)
 
 /** The Koda-managed Codex home. Memoized pure path (no side effects) — safe to call from the
- *  buildEngineEnv chokepoint on every Codex spawn. Directory creation happens in ensureCodexAuthSeed. */
+ *  buildEngineEnv chokepoint on every Codex spawn. Directory creation happens in ensureCodexHomeDir. */
 let cachedHome: string | null = null
 export function codexHome(): string {
   if (!cachedHome) cachedHome = join(app.getPath('userData'), 'codex')
@@ -43,58 +40,21 @@ export function codexHome(): string {
 }
 
 /**
- * The lightweight prerequisite EVERY Codex spawn needs: the isolated home exists and carries the login.
- * Since buildEngineEnv points all Codex spawns (auth probe, model list, login, driver) at the isolated
- * home, this must run before ANY of them — otherwise the pre-session probes read an empty home and Codex
- * reads as signed-out. Cheap + idempotent + fail-soft (mkdir + a one-time auth copy); call it freely.
- * The heavier plugin install lives in ensureCodexHome (session-start only).
+ * The lightweight prerequisite EVERY Codex spawn needs: the isolated home exists (Codex refuses a
+ * CODEX_HOME that points nowhere). Cheap + idempotent + fail-soft; call it freely. The heavier plugin
+ * install lives in ensureCodexHome (session-start only).
+ *
+ * The home deliberately holds its OWN ChatGPT login, minted by Koda's sign-in, and never a copy of
+ * `~/.codex/auth.json` in either direction. `codex login` and `codex logout` revoke the credential
+ * they replace on OpenAI's side, and refresh tokens rotate on use, so two homes holding one grant
+ * kill each other: a terminal `codex login` revoked Koda's live sessions within seconds, and Koda's
+ * sign-in did the same to the terminal. Separate grants on one account coexist like two devices.
  */
-export function ensureCodexAuthSeed(): void {
+export function ensureCodexHomeDir(): void {
   try {
-    const home = codexHome()
-    mkdirSync(home, { recursive: true })
-    // Copy the user's existing ChatGPT login once (only if the isolated home has none — don't clobber a
-    // refreshed token). Absent source is fine: Koda's own login flow writes here instead.
-    const dest = join(home, 'auth.json')
-    const src = join(homedir(), '.codex', 'auth.json')
-    if (!existsSync(dest) && existsSync(src)) copyFileSync(src, dest)
+    mkdirSync(codexHome(), { recursive: true })
   } catch (err) {
-    log.warn('codex-home', 'auth seed failed', (err as Error)?.message)
-  }
-}
-
-/**
- * Mirror a ChatGPT login the user just completed INSIDE Koda back to their standalone `~/.codex`.
- * The seed above flows one way, once, so without this every in-Koda login or account switch strands
- * the standalone CLI on its old token: shell `codex` fails auth refresh while Koda keeps working,
- * and nothing on either surface says why. ChatGPT mode only, on both sides — an api-key credential
- * is Koda-managed billing state that must never leak into the user's own CLI config, and a
- * standalone api-key setup is the user's deliberate choice to keep. Same for a standalone config
- * that stores credentials outside auth.json (cli_auth_credentials_store): a file we write there is
- * at best ignored and at worst overrides that choice, so a non-file store skips the write-back.
- * This stays within the multi-engine ToS line ("never extract/reuse the OAuth token outside the
- * official CLI"): the file moves whole between two official CLI homes, like the seed above, and
- * only the CLI ever uses the token. Fail-soft: a write-back failure must never mark the login that
- * just succeeded as failed.
- */
-export function writeBackCodexAuth(opts: { home?: string; standaloneDir?: string } = {}): void {
-  try {
-    const home = opts.home ?? codexHome()
-    const fresh = readCodexAuth(home)
-    if (fresh?.auth_mode !== 'chatgpt') return
-    const standaloneDir = opts.standaloneDir ?? join(homedir(), '.codex')
-    if (readCodexAuth(standaloneDir)?.auth_mode === 'apikey') return
-    const standaloneConfig = join(standaloneDir, 'config.toml')
-    if (existsSync(standaloneConfig)) {
-      const store = /^\s*cli_auth_credentials_store\s*=\s*"?([\w-]+)"?/m.exec(readFileSync(standaloneConfig, 'utf8'))
-      if (store && store[1] !== 'file') return
-    }
-    mkdirSync(standaloneDir, { recursive: true })
-    const dest = join(standaloneDir, 'auth.json')
-    copyFileSync(join(home, 'auth.json'), dest)
-    chmodSync(dest, 0o600)
-  } catch (err) {
-    log.warn('codex-home', 'auth write-back to ~/.codex failed (standalone codex may go stale)', (err as Error)?.message)
+    log.warn('codex-home', 'home dir create failed', (err as Error)?.message)
   }
 }
 
@@ -152,7 +112,7 @@ function codexApiKeyLogin(bin: string, env: NodeJS.ProcessEnv, apiKey: string): 
  */
 export async function reconcileCodexAuth(opts: { resourcesPath?: string; apiKey?: string | null }): Promise<boolean> {
   try {
-    ensureCodexAuthSeed() // home dir + (a ChatGPT login copied from ~/.codex if present)
+    ensureCodexHomeDir()
     const home = codexHome()
     const authPath = join(home, 'auth.json')
     const backupPath = join(home, 'auth.chatgpt.json')
@@ -170,13 +130,9 @@ export async function reconcileCodexAuth(opts: { resourcesPath?: string; apiKey?
       // Desired: subscription (ChatGPT) billing. NEVER leave apikey auth in place here — that would bill the
       // key the user is switching AWAY from. Restore the backed-up ChatGPT login, else clear to signed-out
       // (the honest state when there's no plan login to fall back to; the UI shows "Not signed in").
-      if (current?.auth_mode !== 'apikey') return true // already on ChatGPT (or no login yet — seed handled it)
-      if (existsSync(backupPath)) {
-        copyFileSync(backupPath, authPath) // restore the ChatGPT login we saved before switching to api
-      } else {
-        rmSync(authPath, { force: true })
-        ensureCodexAuthSeed() // re-copy a standalone ChatGPT login from ~/.codex if one exists; else signed-out
-      }
+      if (current?.auth_mode !== 'apikey') return true // already on ChatGPT (or not signed in yet)
+      if (existsSync(backupPath)) copyFileSync(backupPath, authPath) // restore the login saved before switching to api
+      else rmSync(authPath, { force: true })
     }
     return true
   } catch (err) {
@@ -207,7 +163,6 @@ export interface CodexSkillConfigEntry {
 export interface CodexSkillConfigOptions {
   home?: string
   playwrightWired?: boolean
-  miniAppsWired?: boolean
 }
 
 /**
@@ -230,7 +185,6 @@ export function codexSkillConfig(
   const entries = new Map<string, CodexSkillConfigEntry>()
   const capabilityDisabled = new Set<string>([
     ...(opts.playwrightWired ? [] : [BROWSER_VERIFY_SKILL]),
-    ...(opts.miniAppsWired ? [] : GATED_PACK_SKILLS),
   ])
 
   // The private plugin is an immutable superset. Optional playbooks are switched off per app-server
@@ -392,7 +346,7 @@ export function ensureCodexHome(opts: CodexHomeSetupRequest): Promise<void> {
 
 async function setup(opts: CodexHomeSetupRequest): Promise<void> {
   const home = codexHome()
-  ensureCodexAuthSeed() // home dir + login (shared with the pre-session probes)
+  ensureCodexHomeDir()
 
   // Version/source-keyed immutable catalog. Runtime optional-skill state belongs to each app-server.
   const deepReviewSource = resolveDeepReviewPlugin({ resourcesPath: opts.resourcesPath })
@@ -423,17 +377,6 @@ async function setup(opts: CodexHomeSetupRequest): Promise<void> {
     const from = join(pack.dir, 'skills', name)
     if (existsSync(from)) cpSync(from, join(pluginDir, 'skills', name), { recursive: true })
   }
-  // Codex gets one immutable private catalog. Staged skills remain unreachable when the feature is off
-  // because codexSkillConfig disables their exact paths for that app-server process. This differs from
-  // Claude's second --plugin-dir but prevents concurrent Codex starts from racing over one shared cache.
-  // Absent staging (graduated/stripped build) ⇒ nothing to copy.
-  const staging = resolveStagingPack({ resourcesPath: opts.resourcesPath })
-  if (staging) {
-    for (const name of GATED_PACK_SKILLS) {
-      const from = join(staging.dir, 'skills', name)
-      if (existsSync(from)) cpSync(from, join(pluginDir, 'skills', name), { recursive: true })
-    }
-  }
   // Codex-only supplements (each a dir with a SKILL.md).
   const codexOnly = codexOnlySkillsDir(opts.resourcesPath)
   if (codexOnly) {
@@ -455,6 +398,14 @@ async function setup(opts: CodexHomeSetupRequest): Promise<void> {
   const run = (args: string[]) => execFileP(bin, args, { env, timeout: 30_000 })
   await run(['plugin', 'marketplace', 'add', srcRoot])
   await run(['plugin', 'add', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`])
+  // A same-version cache written before the mini-app playbooks were removed may still hold them, and the
+  // old per-path disable no longer exists, so delete them rather than trust `plugin add` to prune.
+  for (const retired of ['create-mini-app', 'app-data']) {
+    rmSync(join(home, 'plugins', 'cache', MARKETPLACE_NAME, PLUGIN_NAME, opts.appVersion, 'skills', retired), {
+      recursive: true,
+      force: true,
+    })
+  }
   const deepReviewId = `${DEEP_REVIEW_PLUGIN_NAME}@${MARKETPLACE_NAME}`
   if (deepReview) {
     await run(['plugin', 'add', deepReviewId])

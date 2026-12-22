@@ -21,7 +21,9 @@ import {
   publishedRate,
   CACHE_READ_MULTIPLIER,
   CACHE_WRITE_MULTIPLIER,
-  LONG_PROMPT_TOKENS,
+  CACHE_WRITE_1H_MULTIPLIER,
+  PROMPT_TIERS,
+  type PromptTier,
 } from '@shared/model-pricing'
 import { log } from '../logger'
 import type { PricedScanBucket, RatesProvenance, ScanCostSource } from '@shared/ipc'
@@ -33,10 +35,12 @@ export interface TokenRates {
   output: number
   cacheRead: number
   cacheCreation: number
+  /** The 1-hour cache write. Only Claude reports one. */
+  cacheCreation1h: number
 }
 export interface RatePerToken extends TokenRates {
-  /** The second tier for a request whose prompt exceeds LONG_PROMPT_TOKENS, when the model has one. */
-  longPrompt?: TokenRates
+  /** The second tier for a request whose prompt exceeds `overTokens`, when the model has one. */
+  longPrompt?: TokenRates & { overTokens: PromptTier }
 }
 
 // The wire shapes (PricedScanBucket, RatesProvenance, ScanCostSource) live in shared/ipc.ts —
@@ -48,8 +52,9 @@ export const LITELLM_URL =
 const RATES_TTL_MS = 24 * 60 * 60 * 1000
 const FETCH_TIMEOUT_MS = 10_000
 
-// v2 added `longPrompt`; a v1 cache would keep pricing a tiered model flat until its TTL ran out.
-type StoredRates = { version: 2; fetchedAt: number; rates: Record<string, RatePerToken> }
+// v3 added the 1-hour write rate and OpenAI's 272K tier; an older cache would keep pricing without them
+// until its TTL ran out.
+type StoredRates = { version: 3; fetchedAt: number; rates: Record<string, RatePerToken> }
 
 function filePath(): string {
   return join(app.getPath('userData'), 'koda-usage-rates.json')
@@ -73,8 +78,20 @@ function normalizeTableKey(name: string): string {
  */
 const FIRST_PARTY_PREFIXES = new Set(['anthropic', 'openai'])
 
-/** LiteLLM's suffix for the tier the scanner splits on; other thresholds have no bucket to price. */
-const LONG_PROMPT_KEY = `_above_${LONG_PROMPT_TOKENS / 1000}k_tokens`
+/** One tier's rates. `suffix` is LiteLLM's name for a prompt-length tier, empty for the base one. */
+function tokenRates(entry: Record<string, unknown>, suffix = ''): TokenRates | null {
+  const input = finite(entry[`input_cost_per_token${suffix}`])
+  const output = finite(entry[`output_cost_per_token${suffix}`])
+  if (input === null || output === null) return null
+  return {
+    input,
+    output,
+    cacheRead: finite(entry[`cache_read_input_token_cost${suffix}`]) ?? input,
+    cacheCreation: finite(entry[`cache_creation_input_token_cost${suffix}`]) ?? input,
+    cacheCreation1h:
+      finite(entry[`cache_creation_input_token_cost_above_1hr${suffix}`]) ?? input * CACHE_WRITE_1H_MULTIPLIER,
+  }
+}
 
 /**
  * Project the LiteLLM document into rates. Entries missing either base rate are dropped whole: a
@@ -93,27 +110,16 @@ export function parseRateTable(document: unknown): Record<string, RatePerToken> 
     const provider = slash >= 0 ? name.slice(0, slash).toLowerCase() : null
     if (provider !== null && !FIRST_PARTY_PREFIXES.has(provider)) continue
     const entry = raw as Record<string, unknown>
-    const input = finite(entry['input_cost_per_token'])
-    const output = finite(entry['output_cost_per_token'])
-    if (input === null || output === null) continue
+    const base = tokenRates(entry)
+    if (!base) continue
     const bare = normalizeTableKey(name)
     if (provider !== null && fromUnprefixed.has(bare)) continue
     if (provider === null) fromUnprefixed.add(bare)
-    rates[bare] = {
-      input,
-      output,
-      cacheRead: finite(entry['cache_read_input_token_cost']) ?? input,
-      cacheCreation: finite(entry['cache_creation_input_token_cost']) ?? input,
+    rates[bare] = base
+    for (const overTokens of PROMPT_TIERS) {
+      const long = tokenRates(entry, `_above_${overTokens / 1000}k_tokens`)
+      if (long) rates[bare].longPrompt = { ...long, overTokens }
     }
-    const longInput = finite(entry[`input_cost_per_token${LONG_PROMPT_KEY}`])
-    const longOutput = finite(entry[`output_cost_per_token${LONG_PROMPT_KEY}`])
-    if (longInput !== null && longOutput !== null)
-      rates[bare].longPrompt = {
-        input: longInput,
-        output: longOutput,
-        cacheRead: finite(entry[`cache_read_input_token_cost${LONG_PROMPT_KEY}`]) ?? longInput,
-        cacheCreation: finite(entry[`cache_creation_input_token_cost${LONG_PROMPT_KEY}`]) ?? longInput,
-      }
   }
   return rates
 }
@@ -126,7 +132,7 @@ export interface RateTable {
 function readStored(): StoredRates | null {
   try {
     const p = JSON.parse(readFileSync(filePath(), 'utf8'))
-    if (p && typeof p === 'object' && p.version === 2 && typeof p.fetchedAt === 'number' && p.rates && typeof p.rates === 'object')
+    if (p && typeof p === 'object' && p.version === 3 && typeof p.fetchedAt === 'number' && p.rates && typeof p.rates === 'object')
       return p as StoredRates
   } catch {
     // Missing or corrupt cache is just "no table yet"; the named local rates keep pricing.
@@ -164,7 +170,7 @@ export function loadRateTable(fetchImpl: typeof fetch = fetch): Promise<RateTabl
       if (!response.ok) throw new Error(`rate table fetch returned ${response.status}`)
       const rates = parseRateTable(await response.json())
       if (Object.keys(rates).length === 0) throw new Error('rate table parsed to zero models')
-      const next: StoredRates = { version: 2, fetchedAt: Date.now(), rates }
+      const next: StoredRates = { version: 3, fetchedAt: Date.now(), rates }
       try {
         writeFileAtomic(filePath(), JSON.stringify(next))
       } catch (err) {
@@ -199,10 +205,11 @@ function resolveRate(model: string, table: Record<string, RatePerToken>): { rate
         output: pair.outputPerMTok / 1_000_000,
         cacheRead: input * (named.cacheReadMultiplier ?? CACHE_READ_MULTIPLIER),
         cacheCreation: input * CACHE_WRITE_MULTIPLIER,
+        cacheCreation1h: input * CACHE_WRITE_1H_MULTIPLIER,
       }
     }
     return {
-      rate: { ...perToken(named), ...(named.longPrompt ? { longPrompt: perToken(named.longPrompt) } : {}) },
+      rate: { ...perToken(named), ...(named.longPrompt ? { longPrompt: { ...perToken(named.longPrompt), overTokens: named.longPrompt.overTokens } } : {}) },
       source: 'published',
     }
   }
@@ -211,18 +218,20 @@ function resolveRate(model: string, table: Record<string, RatePerToken>): { rate
 
 /** Price scanned buckets against a loaded table. Pure; call sites decide when to load/refresh. */
 export function priceScanBuckets(buckets: ScanBucket[], table: RateTable): PricedScanBucket[] {
-  return buckets.map(({ longPrompt, ...b }) => {
+  return buckets.map(({ promptTier = 0, cacheCreation1h = 0, ...b }) => {
     const resolved = resolveRate(b.model, table.rates)
     if (!resolved) return { ...b, costUsd: null, cacheSavingsUsd: null, costSource: 'unpriced' }
     const { source } = resolved
-    const rate = (longPrompt && resolved.rate.longPrompt) || resolved.rate
+    const { longPrompt } = resolved.rate
+    const rate = longPrompt && promptTier >= longPrompt.overTokens ? longPrompt : resolved.rate
+    const writeCost = (b.cacheCreation - cacheCreation1h) * rate.cacheCreation + cacheCreation1h * rate.cacheCreation1h
     const costUsd =
       b.uncachedInput * rate.input +
       b.cachedInput * rate.cacheRead +
-      b.cacheCreation * rate.cacheCreation +
+      writeCost +
       b.output * rate.output
     const cacheSavingsUsd =
-      b.cachedInput * (rate.input - rate.cacheRead) - b.cacheCreation * (rate.cacheCreation - rate.input)
+      b.cachedInput * (rate.input - rate.cacheRead) - (writeCost - b.cacheCreation * rate.input)
     return { ...b, costUsd, cacheSavingsUsd, costSource: source }
   })
 }

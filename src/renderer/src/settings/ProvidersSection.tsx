@@ -5,16 +5,14 @@ import type {
   CodexAuthStatus,
   CodexBillingMode,
   EngineId,
-  MiniAppBridgeInfo,
   RateLimitInfo,
 } from '@shared/ipc'
 import { Collapse, motion, spring } from '../motion'
 import { Caret } from '../Caret'
 import { useWorkspace } from '../workspace/store'
-import { SegmentedControl, SettingsNote, SettingsRow, SettingsSection, Toggle } from './controls'
+import { SegmentedControl, SettingsNote, SettingsRow, SettingsSection } from './controls'
 import { BusyText, Button, PixelGlyph, cx } from '../ui'
 import { liveRateLimitWindows } from '@shared/rate-limits'
-import { fmtUsd } from './usage-format'
 import { engineCapabilities } from '@shared/engine-capabilities'
 
 // ── AI providers (engine billing, one tab per provider) ─────────────────────────────
@@ -104,7 +102,6 @@ export function ProvidersSection() {
             {claudeReady && !apiAlways && (
               <PlanLimits engineId="claude" windows={rateLimits.claude ?? {}} />
             )}
-            <AppKeyAccess hasKey={billing?.hasKey ?? false} />
           </ProviderPanel>
         </div>
 
@@ -419,14 +416,14 @@ function ClaudeSignIn({ billing, onChanged }: { billing: BillingState | null; on
 // lands on; 'api' (always) is the only one that spends on every turn — its blurb turns amber to warn.
 const BILLING_MODE_OPTIONS: { value: BillingMode; label: string; title: string }[] = [
   { value: 'subscription', label: 'Subscription only', title: 'Stop at your plan limit. Never spend API money.' },
-  { value: 'auto', label: 'After my limit', title: 'Run on your plan; switch to your key when you hit the limit (asks first).' },
+  { value: 'auto', label: 'After my limit', title: 'Run on your plan; switch to your key when a subscription-wide limit is reached (asks first).' },
   { value: 'api', label: 'Always', title: 'Bill every turn to your API key. Real per-token dollars.' },
 ]
 
 const MODE_BLURB: Record<BillingMode, string> = {
   subscription:
     'Your key is stored but unused, so turns bill your plan and stop when you hit its limit.',
-  auto: 'Turns bill your plan until you hit the limit, then Koda asks once and continues on your key until the plan resets.',
+  auto: 'Koda asks before using your key only when a limit shared by all models is reached.',
   api: 'Every turn bills your Anthropic API account in real per-token dollars, with no plan window.',
 }
 
@@ -504,7 +501,7 @@ function ApiKeyBody({ billing, onChanged }: { billing: BillingState | null; onCh
           </SettingsRow>
           <SettingsRow
             label="Stored key"
-            description="Kept encrypted on this Mac and handed to the engine as its credential, never anywhere else."
+            description="Use a workspace-scoped Anthropic API key, kept encrypted on this Mac."
             control={
               <div className="flex items-center gap-2">
                 <Button variant="secondary" onClick={() => setReplacing(true)}>Replace</Button>
@@ -516,7 +513,7 @@ function ApiKeyBody({ billing, onChanged }: { billing: BillingState | null; onCh
       ) : (
         <SettingsNote>
           Spend your own Anthropic API credits instead of your subscription, per token and with no 5-hour
-          or weekly plan limit. Create a key at console.anthropic.com, and after saving choose whether it
+          or weekly plan limit. Create a workspace-scoped key at console.anthropic.com, and after saving choose whether it
           runs only past your plan limit or always.
         </SettingsNote>
       )}
@@ -915,61 +912,4 @@ function fmtReset(resetsAt: number): string {
   const time = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
   const sameDay = d.toDateString() === new Date().toDateString()
   return sameDay ? time : `${d.toLocaleDateString(undefined, { weekday: 'short' })} ${time}`
-}
-
-// ── App AI calls (the Lane B bridge consent) ─────────────────────────────────────────
-/** Per-app "may use your API key" toggles + what each app's own AI calls have cost. Only mini apps
- *  the agent registered appear; nothing renders while there are none (or the mini-apps flag is off —
- *  main returns [] then, same gate as the launcher rail). Consent is off by default and only ever
- *  flipped here — user-visible, never silent. Optional-chained: a dev-HMR renderer can be newer than
- *  its preload. */
-function AppKeyAccess({ hasKey }: { hasKey: boolean }) {
-  const [apps, setApps] = useState<MiniAppBridgeInfo[]>([])
-  useEffect(() => {
-    const refresh = (): void => {
-      window.koda.miniAppsBridgeInfo?.().then(setApps).catch(console.error)
-    }
-    refresh()
-    // Spend updates and app installs both ride the miniApps:changed push.
-    return window.koda.onMiniAppsChanged?.(refresh)
-  }, [])
-  if (apps.length === 0) return null
-
-  const setConsent = (dir: string, allowed: boolean): void => {
-    // Optimistic — the push confirms; a failure snaps back on the next refresh.
-    setApps((prev) => prev.map((a) => (a.dir === dir ? { ...a, consent: allowed } : a)))
-    window.koda.miniAppsSetBridgeConsent?.({ dir, allowed }).catch(console.error)
-  }
-
-  return (
-    <SettingsSection
-      title="App AI calls"
-      note={
-        <>
-          An app with AI built into its own screens pays for those calls with your API key rather than
-          your subscription, and each app needs your permission first.
-          {!hasKey && ' No API key is connected yet, so an allowed app still can’t call until you add one above.'}
-        </>
-      }
-    >
-      {apps.map((a) => (
-        <SettingsRow
-          key={a.dir}
-          label={a.name}
-          description={
-            a.spend.usd > 0
-              ? `${fmtUsd(a.spend.usd)} so far · ${a.spend.inputTokens.toLocaleString()} in / ${a.spend.outputTokens.toLocaleString()} out`
-              : 'No AI calls yet.'
-          }
-          control={
-            <Toggle
-              checked={a.consent}
-              onChange={(next) => setConsent(a.dir, next)}
-              label={`${a.name} may use your API key`}
-            />
-          }
-        />
-      ))}
-    </SettingsSection>
-  )
 }

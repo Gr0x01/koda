@@ -2,6 +2,12 @@ import type { RateLimitInfo } from './ipc'
 
 export const RATE_LIMIT_WARNING_PERCENT = 75
 
+/** Only known subscription-wide windows can justify an account-wide paid fallback.
+ *  Per-model caps and unfamiliar provider windows remain visible without changing billing. */
+export function isSubscriptionWideWindow(type: string): boolean {
+  return type === 'five_hour' || type === 'seven_day' || type === 'weekly'
+}
+
 export function rateLimitBand(percent: number): string {
   if (percent >= 100) return 'rejected'
   if (percent >= RATE_LIMIT_WARNING_PERCENT) return 'warning'

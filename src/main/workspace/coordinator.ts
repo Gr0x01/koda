@@ -1,18 +1,9 @@
 /**
- * Workspace resolver — SHAPE ONLY, deliberately unimplemented and unwired.
- *
- * This file exists so the next build session starts from an agreed seam rather than re-deriving one.
- * It contains types and signatures; there is no implementation, no module state, and no call site.
- * Adding one is build step 1 of Documents/architecture/session-workstream-isolation.md, and the
- * plan's own sequencing rule holds: nothing may turn on until the consumer inventory
- * (Documents/architecture/session-workstream-root-inventory.md) and this resolver both exist.
- *
- * The whole point of the file: today `cwd` means fourteen different things and is resolved in two
- * unrelated places — `rootForSender()` (the caller's *window*, 74 IPC channels) and
- * `getSessionCwd()` (the session's spawn dir, 1 channel). A second root spread outward from the
- * engine is what sank the rejected attempt across 56 files. Resolving inward through one owner is
- * the replacement, and branded types are what make a swap a compile error instead of a review catch.
+ * Main-owned project/workspace/birth roots. Legacy records are materialized without creating Git
+ * state. Writer leases and automatic worktrees remain a separate, disabled lifecycle.
  */
+import { createHash } from 'node:crypto'
+import { isAbsolute } from 'node:path'
 import type { EngineId } from '@shared/ipc'
 
 // ── Branded roots ────────────────────────────────────────────────────────────
@@ -23,7 +14,7 @@ import type { EngineId } from '@shared/ipc'
 // review question into a build failure.
 
 /** Durable identity of the project the user opened: window, session archive, project memory, Koda
- *  metadata, backup identity, registered live mini app. Never moves when a session binds. */
+ *  metadata, backup identity. Never moves when a session binds. */
 export type ProjectRoot = string & { readonly __projectRoot: unique symbol }
 
 /** The checkout one workstream executes in: engine cwd and sandbox, user Git, source files, that
@@ -39,13 +30,17 @@ export type WorkspaceRoot = string & { readonly __workspaceRoot: unique symbol }
  */
 export type ConversationRoot = string & { readonly __conversationRoot: unique symbol }
 
-/** Sole sanctioned way to mint a `ProjectRoot`: realpath-resolved, absolute, and validated once at
- *  the point a user actually picks a folder. */
-export declare function asProjectRoot(absoluteRealPath: string): ProjectRoot
+// Keep the original absolute spelling: the Claude transcript slug and existing project-store
+// filename depend on it. In particular, do not replace an unavailable checkout with another path.
+export function asProjectRoot(path: string): ProjectRoot {
+  if (!path || !isAbsolute(path)) throw new Error('No absolute project root is available.')
+  return path as ProjectRoot
+}
 
-/** Sole sanctioned way to mint a `WorkspaceRoot`. Only the coordinator calls this, after it has
- *  validated the checkout's Git top level and common dir. */
-export declare function asWorkspaceRoot(absoluteRealPath: string): WorkspaceRoot
+export function asWorkspaceRoot(path: string): WorkspaceRoot {
+  if (!path || !isAbsolute(path)) throw new Error('No absolute workspace root is available.')
+  return path as WorkspaceRoot
+}
 
 // ── Records ──────────────────────────────────────────────────────────────────
 
@@ -99,6 +94,50 @@ export interface ResolvedSessionRoots {
   workspaceRoot: WorkspaceRoot
   conversationRoot?: ConversationRoot
   engineId?: EngineId
+}
+
+/** Version-one migration is a view of the existing durable cwd. One project may contain several
+ * legacy workstreams: equal recorded checkouts share an id, distinct roots never collapse. */
+export function legacySessionRoots(sessionId: string, project: string, recordedCwd: string): ResolvedSessionRoots {
+  const projectRoot = asProjectRoot(project)
+  const workspaceRoot = asWorkspaceRoot(recordedCwd)
+  const workstreamId = 'legacy-' + createHash('sha256').update(JSON.stringify([project, recordedCwd])).digest('hex')
+  return {
+    binding: { sessionId, projectId: projectRoot, workstreamId, authority: 'write' },
+    projectRoot, workspaceRoot, conversationRoot: recordedCwd as ConversationRoot,
+  }
+}
+
+export class SessionRootRegistry {
+  private readonly records = new Map<string, ResolvedSessionRoots>()
+
+  remember(sessionId: string, recordedCwd: string, project: string = recordedCwd): ResolvedSessionRoots {
+    const known = this.records.get(sessionId)
+    if (known) {
+      if (String(known.projectRoot) !== project || String(known.workspaceRoot) !== recordedCwd)
+        throw new Error('This session already belongs to another workspace.')
+      return known
+    }
+    const roots = legacySessionRoots(sessionId, project, recordedCwd)
+    this.records.set(sessionId, roots)
+    return roots
+  }
+
+  get(sessionId: string): ResolvedSessionRoots | undefined {
+    return this.records.get(sessionId)
+  }
+  delete(sessionId: string): void { this.records.delete(sessionId) }
+  keys(): IterableIterator<string> { return this.records.keys() }
+  entries(): IterableIterator<[string, ResolvedSessionRoots]> { return this.records.entries() }
+
+  /** A supplied session id must resolve in the sender's project. A missing/foreign id cannot turn
+   * into a window-scoped request. Only genuine no-id actions use the project's checkout. */
+  forProject(sessionId: string, project: string): ResolvedSessionRoots {
+    const known = this.records.get(sessionId)
+    if (!known || String(known.projectRoot) !== project)
+      throw new Error('That session does not belong to this project.')
+    return known
+  }
 }
 
 // ── The binding handshake ────────────────────────────────────────────────────
@@ -157,25 +196,10 @@ export interface LeaseWait {
   holderLabel: string
 }
 
-// ── IPC route scope registry ─────────────────────────────────────────────────
-
-/**
- * Every filesystem-affecting IPC route declares which root it resolves against. `project-global-
- * mutation` is the serialized lane for `.koda/memory`, guardrails, and project skills: canonical
- * content, but separately leased and separately checkpointed, and never staged onto whichever
- * feature branch happens to write it.
- *
- * A test walks the registry and fails when a new filesystem-affecting handler has no declaration.
- * That tripwire is what stops the next ambiguous path from being introduced by accident.
- */
-export type IpcRootScope = 'project' | 'workspace' | 'project-global-mutation'
-
-export type IpcRootScopeRegistry = Readonly<Record<string, IpcRootScope>>
-
 // ── The coordinator ──────────────────────────────────────────────────────────
 
 /**
- * One instance, owned by the main process. It is the ONLY thing allowed to translate a `sessionId`
+ * Planned binding lifecycle, to be implemented behind the isolation flag. It translates a `sessionId`
  * into a root. No renderer, phone client, IPC handler, or engine driver accepts a free-form workspace
  * path — which is why `StartSessionRequestSchema.cwd` and the phone's eight `projectPath` wire
  * parameters have to close before any of this turns on.
@@ -221,9 +245,6 @@ export interface WorkspaceCoordinator {
    *  leaves the branch untouched. */
   reconcile(projectId: string): Promise<void>
 
-  /** Old `cwd`-only session records become one `canonical` legacy workstream with
-   *  `projectRoot === workspaceRoot`. They are never moved retroactively.
-   *  OPEN (inventory §11.8): a project whose sessions were spawned in different directories collapses
-   *  into one record under this signature. Confirm with RB before implementing. */
+  /** One legacy workstream per distinct recorded cwd; never relocate an existing conversation. */
   migrateLegacySessions(projectId: string): Promise<void>
 }

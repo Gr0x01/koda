@@ -22,6 +22,7 @@ import {
   docExcerpt,
   invalidateDocsCache,
   listProjectDocs,
+  listProjectDocsWithExcerpts,
   queryLibrary,
   readProjectFile,
   readProjectImage,
@@ -741,5 +742,63 @@ describe('renameProjectPath document titles', () => {
     file('Documents/notes.md', '---\ntitle: Field notes\nkind: note\n---\n\nBody.\n')
     const renamed = await renameProjectPath(root, 'Documents/notes.md', 'Documents/trip.md')
     expect(readFileSync(renamed, 'utf8')).toBe('---\ntitle: Field notes\nkind: note\n---\n\nBody.\n')
+  })
+})
+
+describe('listProjectDocsWithExcerpts', () => {
+  it('returns the walk\'s own prose excerpt per doc, never the frontmatter', async () => {
+    file('Documents/a.md', '---\ntitle: A\n---\n\nAlpha prose here.\n')
+    file('Documents/b.md', '')
+    const docs = await listProjectDocsWithExcerpts(root)
+    const byName = new Map(docs.map((d) => [d.name, d]))
+    expect(byName.get('a.md')!.excerpt).toContain('Alpha prose here.')
+    expect(byName.get('a.md')!.excerpt).not.toContain('title:')
+    expect(byName.get('b.md')!.excerpt).toBeUndefined()
+  })
+
+  it('gives a symlink swapped in after the walk no excerpt through a fresh walk', async () => {
+    const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), 'koda-excerpt-outside-')))
+    writeFileSync(join(outsideDir, 'secret.md'), 'outside-secret\n')
+    file('Documents/safe.md', 'ordinary\n')
+    rmSync(join(root, 'Documents', 'safe.md'))
+    symlinkSync(join(outsideDir, 'secret.md'), join(root, 'Documents', 'safe.md'))
+    const docs = await listProjectDocsWithExcerpts(root)
+    expect(JSON.stringify(docs)).not.toContain('outside-secret')
+    rmSync(outsideDir, { recursive: true, force: true })
+  })
+})
+
+describe('the documents walk under parallel reads', () => {
+  it('keeps depth-first entry order for equal mtimes', async () => {
+    for (const d of ['x', 'y', 'z']) for (const n of ['1', '2', '3']) file(`Documents/${d}/${n}.md`, n)
+    file('Documents/top.md', 't')
+    file('Documents/x/deep/1.md', 'd')
+    const when = new Date(1_700_000_000_000)
+    const all = (await listProjectDocs(root)).map((d) => d.path)
+    for (const p of all) utimesSync(p, when, when)
+    invalidateDocsCache(root)
+    // Reference: the old sequential walk's order, rebuilt from readdir.
+    const expected: string[] = []
+    const visit = (dir: string): void => {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        if (e.isDirectory()) visit(join(dir, e.name))
+        else if (e.name.endsWith('.md')) expected.push(join(dir, e.name))
+      }
+    }
+    visit(join(root, 'Documents'))
+    expect((await listProjectDocs(root)).map((d) => d.path)).toEqual(expected)
+  })
+
+  it('cuts at the scan cap in entry order and reports the result as partial', async () => {
+    const dir = join(root, 'Documents')
+    mkdirSync(dir, { recursive: true })
+    for (let i = 0; i < 8005; i++) writeFileSync(join(dir, `f${String(i).padStart(5, '0')}.md`), 'x')
+    const order = readdirSync(dir)
+    const beyondCap = join(dir, order[8002])
+    const future = new Date(Date.now() + 60_000)
+    utimesSync(beyondCap, future, future) // newest, so only the cap can keep it out
+    const lib = await queryLibrary(root, {})
+    expect(lib.truncated).toBe(true)
+    expect(lib.docs.map((d) => d.rel)).not.toContain(`Documents/${order[8002]}`)
   })
 })

@@ -97,17 +97,6 @@ export type CreateInteractiveFn = (
   args: CreateInteractiveRequest,
 ) => Promise<CreateInteractiveResult>
 
-/** Mini-app lifecycle capability (mini-apps-plan.md): install/start/stop/status for the project's mini
- *  apps. The broker drives; the manager resolves session → project → app dir (containment) and the
- *  supervisor (mini-apps.ts) owns the processes. The verbs are advertised only when register() is told
- *  the mini-apps flag is on — that's this feature's activation seam. Results are JSON-stringified. */
-export interface MiniAppsFns {
-  install: (sessionId: string, path: string) => Promise<unknown>
-  start: (sessionId: string, path: string) => Promise<unknown>
-  stop: (sessionId: string, path: string) => Promise<unknown>
-  status: (sessionId: string) => Promise<unknown>
-}
-
 /** The MCP server name — MUST match the `mcp__koda_broker__approve` tool reference on the engine.
  *  Exported so the Codex driver attaches the same server under the same `mcp_servers.<name>` key. */
 export const SERVER_NAME = 'koda_broker'
@@ -122,16 +111,10 @@ const TOOL_VIEW_PREVIEW = 'view_preview'
 const TOOL_ENSURE_TOOL = 'ensure_tool'
 const TOOL_OPEN_TERMINAL = 'open_terminal'
 const TOOL_PRESENT_FILE = 'present_file'
-const TOOL_APP_INSTALL = 'app_install'
-const TOOL_APP_START = 'app_start'
-const TOOL_APP_STOP = 'app_stop'
-const TOOL_APP_STATUS = 'app_status'
 const TOOL_KEEP_DOCUMENT = 'keep_document'
 const TOOL_STAR_DOCUMENT = 'star_document'
 const TOOL_CREATE_DOCUMENT = 'create_document'
 const TOOL_CREATE_INTERACTIVE = 'create_interactive'
-/** The mini-app lifecycle verbs — advertised only when the mini-apps flag is on (register() opts). */
-const MINI_APP_TOOLS = new Set([TOOL_APP_INSTALL, TOOL_APP_START, TOOL_APP_STOP, TOOL_APP_STATUS])
 /** The env var the engine expands for the bearer token (kept out of argv). */
 export const BROKER_TOKEN_ENV = 'KODA_BROKER_TOKEN'
 
@@ -148,13 +131,13 @@ export const BROKER_TOKEN_ENV = 'KODA_BROKER_TOKEN'
  * both engines route on.
  */
 export const CREATE_DOCUMENT_GUIDANCE =
-  'Create a new document in the user\'s Documents/ folder, in the format the ask actually needs. Choose by what the reader will DO with it, never by the word they used. Writing, revising, citing, or maintaining something that has to stay editable and quotable → format "markdown". Comparing, inspecting, navigating, or interacting — a page with controls, a filterable table, a chart, a walkthrough — → format "html", one self-contained file whose own styles and scripts run inside Koda\'s sandbox (no external fonts, stylesheets, scripts, or network requests: inline everything). A recurring workflow with data that has to persist between uses is a mini app, NOT a document — do not force it into one here. Sending a file into a Word workflow, or freezing it for print or signature, is an office handoff Koda cannot produce yet: say so plainly instead of approximating it in another format. Koda writes the title, date, kind and provenance (frontmatter for Markdown, koda: meta tags for HTML) — you write the content. The name is deduped, never clobbered, and the result tells you the path it actually got.'
+  'Create a new document in the user\'s Documents/ folder, in the format the ask actually needs. Choose by what the reader will DO with it, never by the word they used. Writing, revising, citing, or maintaining something that has to stay editable and quotable → format "markdown". Comparing, inspecting, navigating, or interacting — a page with controls, a filterable table, a chart, a walkthrough — → format "html", one self-contained file whose own styles and scripts run inside Koda\'s sandbox (no external fonts, stylesheets, scripts, or network requests: inline everything). A tool the user will keep using with saved data is an ordinary project, NOT a document: build it as a normal web app in the project folder and show it with Preview. Sending a file into a Word workflow, or freezing it for print or signature, is an office handoff Koda cannot produce yet: say so plainly instead of approximating it in another format. Koda writes the title, date, kind and provenance (frontmatter for Markdown, koda: meta tags for HTML) — you write the content. The name is deduped, never clobbered, and the result tells you the path it actually got.'
 
 /** create_interactive carries the SAME four-branch routing rule as create_document, restated for the
  *  selection→view move, plus the boundary that it writes only the artifact and never the source.
  *  Exported for the same routing assay. */
 export const CREATE_INTERACTIVE_GUIDANCE =
-  'Turn a passage of an existing document into a self-contained interactive HTML view filed beside it — the move for when part of a written document wants comparing, inspecting, navigating, or tuning rather than reading. Same routing rule as create_document: prose that is being written, revised, or cited stays Markdown; a recurring workflow with persistent data is a mini app, not a document; a Word or print handoff is not available yet, so say so. Pass the source document, the exact passage, and a name for the view. Koda writes ONE new file and returns its project-relative path — it does not touch the source document, so if the user wants the narrative to point at the view, add an ordinary relative Markdown link yourself.'
+  'Turn a passage of an existing document into a self-contained interactive HTML view filed beside it — the move for when part of a written document wants comparing, inspecting, navigating, or tuning rather than reading. Same routing rule as create_document: prose that is being written, revised, or cited stays Markdown; a tool the user will keep using with saved data is an ordinary project built as a normal web app and shown with Preview, not a document; a Word or print handoff is not available yet, so say so. Pass the source document, the exact passage, and a name for the view. Koda writes ONE new file and returns its project-relative path — it does not touch the source document, so if the user wants the narrative to point at the view, add an ordinary relative Markdown link yourself.'
 
 interface CapabilityDirectoryEntry {
   id: string
@@ -189,7 +172,7 @@ const CAPABILITY_DIRECTORY: CapabilityDirectoryDefinition[] = [
     label: 'Stage',
     outcome: 'Show a file you created or changed in Koda, with an optional source location.',
     tools: [TOOL_PRESENT_FILE],
-    note: 'Use preview_file for static HTML and preview for a running app.',
+    note: 'An HTML file opens in Preview. For a running app use preview.',
   },
   {
     id: 'environment',
@@ -204,13 +187,7 @@ const CAPABILITY_DIRECTORY: CapabilityDirectoryDefinition[] = [
     outcome:
       'Create a document in the format the ask needs — Markdown to write and revise, self-contained HTML to compare, inspect, navigate, or interact — turn a passage of one into an interactive view beside it, keep a conversation as a durable document when the user explicitly asks, and put a document on (or take it off) this project\'s shelf.',
     tools: [TOOL_CREATE_DOCUMENT, TOOL_CREATE_INTERACTIVE, TOOL_KEEP_DOCUMENT, TOOL_STAR_DOCUMENT],
-    note: 'A recurring workflow with data that persists is a mini app, not a document. Never create a kept document on the agent\'s own initiative.',
-  },
-  {
-    id: 'mini-apps',
-    label: 'Mini apps',
-    outcome: 'Register and control this project\'s Koda mini-app lifecycle.',
-    tools: [TOOL_APP_INSTALL, TOOL_APP_START, TOOL_APP_STOP, TOOL_APP_STATUS],
+    note: 'A tool the user will keep using with saved data is an ordinary project, not a document. Never create a kept document on the agent\'s own initiative.',
   },
 ]
 
@@ -282,8 +259,6 @@ export class PermissionBroker {
     private readonly ensureTool: EnsureToolFn,
     /** Put the terminal on stage for the user, optionally staging (never running) a command at the prompt. */
     private readonly openTerminal: OpenTerminalFn,
-    /** Mini-app lifecycle verbs (install/start/stop/status) — surfaced only when register() opts in. */
-    private readonly miniApps: MiniAppsFns,
     /** "Keep this as a document": write the conversation the user asked to keep into their Documents/. */
     private readonly keepDocument: KeepDocumentFn,
     /** Explicit presentation: show an existing workspace file on every Koda control head. */
@@ -335,15 +310,12 @@ export class PermissionBroker {
    * Create a per-session MCP server/transport. Call after ensureListening, before spawn.
    * `includeApprove` exposes the `approve` permission-prompt tool — true for Claude (its tool-gating
    * transport), false for Codex (native approvals; it only consumes the capability tools below).
-   * `includeMiniApps` surfaces the mini-app lifecycle verbs — the caller reads the dogfood flag
-   * (loadMiniAppsEnabled) at session start; a normal release keeps them invisible.
    */
-  async register(sessionId: string, opts: { includeApprove?: boolean; includeMiniApps?: boolean } = {}): Promise<void> {
+  async register(sessionId: string, opts: { includeApprove?: boolean } = {}): Promise<void> {
     // Defensive: the manager always disposes a live session before re-registering, but if that invariant
     // ever slipped a bare re-register would orphan the prior entry's keepalive interval + MCP server.
     if (this.sessions.has(sessionId)) await this.unregister(sessionId)
     const includeApprove = opts.includeApprove ?? true
-    const includeMiniApps = opts.includeMiniApps ?? false
     const token = randomUUID()
     const server = new Server({ name: SERVER_NAME, version: '1.0.0' }, { capabilities: { tools: {} } })
 
@@ -456,7 +428,7 @@ export class PermissionBroker {
         {
           name: TOOL_PRESENT_FILE,
           description:
-            "Put an existing project file on Koda's Stage so the user can see it. Use this for the primary artifact you made or changed; Koda also supplies a completed-turn file list as a fallback. Paths are project-relative. Markdown defaults to the rendered document view; other files default to the file view. A line/column target forces the file view. Diff view uses this turn's recovery point and is unavailable if that checkpoint failed. For static HTML use preview_file, and for a running app use preview.",
+            "Put an existing project file on Koda's Stage so the user can see it. Use this for the primary artifact you made or changed; Koda also supplies a completed-turn file list as a fallback. Paths are project-relative. Markdown defaults to the rendered document view; an HTML page opens in Preview with its own images and scripts; other files default to the file view. A line/column target forces the file view. Diff view uses this turn's recovery point and is unavailable if that checkpoint failed. For a running app use preview.",
           inputSchema: {
             type: 'object',
             properties: {
@@ -468,51 +440,6 @@ export class PermissionBroker {
             required: ['path'],
             additionalProperties: false,
           },
-        },
-        {
-          name: TOOL_APP_INSTALL,
-          description:
-            'Register a mini app with Koda\'s lifecycle supervisor: validates its koda-app.json manifest (name, entry, icon, data paths) and records it. Pass the project-relative path to the app folder (e.g. "apps/fitness"). This does NOT install npm dependencies — do that yourself with Bash in the app folder. Idempotent.',
-          inputSchema: {
-            type: 'object',
-            properties: {
-              path: { type: 'string', description: 'Project-relative path to the app folder, e.g. "apps/fitness".' },
-            },
-            required: ['path'],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: TOOL_APP_START,
-          description:
-            "Start a mini app under Koda's supervisor — the ONLY way to run an app server (never start one with Bash; a Bash-started server dies with the session and nobody owns its port). Koda assigns the port (the app must read the PORT env var and bind 127.0.0.1), waits until it's actually serving, restarts it on crashes with backoff, and keeps it running across Koda relaunches until app_stop. Auto-registers a valid manifest, so a prior app_install isn't required. Returns { url } — the app's address AS OF THIS CALL. Koda reassigns the port on every restart, so never remember a url or a port from an earlier message: call app_status when you need the current one.",
-          inputSchema: {
-            type: 'object',
-            properties: {
-              path: { type: 'string', description: 'Project-relative path to the app folder, e.g. "apps/fitness".' },
-            },
-            required: ['path'],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: TOOL_APP_STOP,
-          description:
-            'Stop a running mini app and stop keeping it alive (it will no longer restart on crash or when Koda relaunches). Idempotent.',
-          inputSchema: {
-            type: 'object',
-            properties: {
-              path: { type: 'string', description: 'Project-relative path to the app folder, e.g. "apps/fitness".' },
-            },
-            required: ['path'],
-            additionalProperties: false,
-          },
-        },
-        {
-          name: TOOL_APP_STATUS,
-          description:
-            "List this project's mini apps with their live state (starting / running / stopped / crashed), URL, pid, restart count, and whether they start when Koda launches. This is the way to get a running app's CURRENT url — Koda reassigns the port on every restart, so a url from an earlier message may already be dead. 'crashed' means it exited repeatedly and the supervisor gave up — fix the app, then app_start again.",
-          inputSchema: { type: 'object', properties: {}, additionalProperties: false },
         },
         {
           name: TOOL_KEEP_DOCUMENT,
@@ -641,9 +568,7 @@ export class PermissionBroker {
             additionalProperties: false,
           },
         },
-      ].filter(
-        (t) => (includeApprove || t.name !== TOOL_APPROVE) && (includeMiniApps || !MINI_APP_TOOLS.has(t.name)),
-      )
+      ].filter((t) => includeApprove || t.name !== TOOL_APPROVE)
     const registeredToolNames = new Set(registeredTools.map((tool) => tool.name))
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: registeredTools }))
 
@@ -768,6 +693,10 @@ export class PermissionBroker {
           return toolError(new Error('view must be auto, document, file, or diff'))
         const line = typeof args.line === 'number' ? args.line : undefined
         const column = typeof args.column === 'number' ? args.column : undefined
+        const previewed = line === undefined ? await this.presentHtmlInPreview(sessionId, path, view) : null
+        if (previewed) {
+          return { content: [{ type: 'text', text: JSON.stringify({ shown: true, surface: 'preview', url: previewed.url }) }] }
+        }
         try {
           const receipt = await this.presentFile(sessionId, {
             path,
@@ -854,26 +783,6 @@ export class PermissionBroker {
           return toolError(err)
         }
       }
-      if (MINI_APP_TOOLS.has(req.params.name)) {
-        // Defense in depth: an unadvertised verb must also be uncallable (a session registered with the
-        // flag off never reaches the supervisor, even if the agent guesses the tool name).
-        if (!includeMiniApps) return toolError(new Error('mini apps are not enabled'))
-        const path = String(args.path ?? '').trim()
-        try {
-          switch (req.params.name) {
-            case TOOL_APP_INSTALL:
-              return { content: [{ type: 'text', text: JSON.stringify(await this.miniApps.install(sessionId, path)) }] }
-            case TOOL_APP_START:
-              return { content: [{ type: 'text', text: JSON.stringify(await this.miniApps.start(sessionId, path)) }] }
-            case TOOL_APP_STOP:
-              return { content: [{ type: 'text', text: JSON.stringify(await this.miniApps.stop(sessionId, path)) }] }
-            default:
-              return { content: [{ type: 'text', text: JSON.stringify(await this.miniApps.status(sessionId)) }] }
-          }
-        } catch (err) {
-          return toolError(err)
-        }
-      }
       if (req.params.name === TOOL_VIEW_PREVIEW) {
         try {
           const { data, mimeType } = await this.capturePreview(sessionId)
@@ -937,10 +846,27 @@ export class PermissionBroker {
    * already put the document on disk.
    */
   private async presentOnStage(sessionId: string, path: string): Promise<void> {
+    if (await this.presentHtmlInPreview(sessionId, path)) return
     try {
       await this.presentFile(sessionId, { path })
     } catch (err) {
       log.warn('broker', 'present-on-create failed', err instanceof Error ? err.message : err)
+    }
+  }
+
+  /**
+   * An HTML file is a page to look at, so showing one lands in Preview, which serves the page's own
+   * images, scripts, and styles. The Stage's document frame admits only the single file, so a page built
+   * from sibling assets renders broken there. Null means "use the Stage": a non-HTML file, an explicit
+   * source or diff view, or no Preview to open (a windowless, phone-driven session).
+   */
+  private async presentHtmlInPreview(sessionId: string, path: string, view?: string): Promise<{ url: string } | null> {
+    if (!/\.html?$/i.test(path) || (view && view !== 'auto' && view !== 'document')) return null
+    try {
+      return await this.previewFile(sessionId, path)
+    } catch (err) {
+      log.warn('broker', 'html preview fell back to the Stage', err instanceof Error ? err.message : err)
+      return null
     }
   }
 

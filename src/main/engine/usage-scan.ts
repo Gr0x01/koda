@@ -31,14 +31,17 @@ import { join } from 'node:path'
 import { writeFileAtomic } from '../atomic-write'
 import { codexHome } from './codex-home'
 import { log } from '../logger'
-import { LONG_PROMPT_TOKENS } from '@shared/model-pricing'
+import { promptTierOf, type PromptTier } from '@shared/model-pricing'
 import type { EngineId, PricedScanBucket, ScanOrigin, ScanSource } from '@shared/ipc'
 
 /** The scanner's bucket is the shared wire shape minus the pricing fields usage-pricing.ts adds. */
 export type ScanBucket = Omit<PricedScanBucket, 'costUsd' | 'cacheSavingsUsd' | 'costSource'> & {
-  /** Every record in the bucket carried a prompt over LONG_PROMPT_TOKENS. Tiers are decided per
-   *  request, and only the scanner still sees one, so it splits the cell for usage-pricing.ts. */
-  longPrompt?: boolean
+  /** The highest published prompt-length boundary every record in the bucket was over, or 0. Tiers are
+   *  decided per request, and only the scanner still sees one, so it splits the cell for
+   *  usage-pricing.ts. */
+  promptTier?: PromptTier | 0
+  /** The part of `cacheCreation` written to the 1-hour cache, which costs more than the 5-minute one. */
+  cacheCreation1h?: number
 }
 
 export interface ScanSummary {
@@ -48,9 +51,9 @@ export interface ScanSummary {
   scanMs: number
 }
 
-/** [hourStartMs, model, claudeSessionId, uncachedInput, cachedInput, cacheCreation, output, reasoning, dedupeKey]
+/** [hourStartMs, model, claudeSessionId, uncachedInput, cachedInput, cacheCreation, output, reasoning, dedupeKey, cacheCreation1h]
  *  Claude rows carry their session id ('' for Codex, whose origin is fixed by root). */
-type Row = [number, string, string, number, number, number, number, number, string | null]
+type Row = [number, string, string, number, number, number, number, number, string | null, number]
 
 /** The Codex parser's carry-over between lines, persisted so an appended tail parses in context. */
 type CodexState = { model: string; previousDelta: string }
@@ -66,8 +69,8 @@ type FileCache = {
 }
 
 type Stored = {
-  // v3: rows carry the Claude session id instead of a parse-time origin, and files carry offsets.
-  version: 3
+  // v4: rows carry the 1-hour share of their cache writes.
+  version: 4
   /** Claude engine-session ids Koda has driven → last-seen local day (pruned by age). */
   knownClaudeSessions: Record<string, string>
   files: Record<string, FileCache>
@@ -80,7 +83,7 @@ function filePath(): string {
 }
 
 function emptyStore(): Stored {
-  return { version: 3, knownClaudeSessions: {}, files: {} }
+  return { version: 4, knownClaudeSessions: {}, files: {} }
 }
 
 // Same fail-soft posture as usage-history.ts: an unreadable file is preserved for later diagnosis
@@ -88,7 +91,7 @@ function emptyStore(): Stored {
 function read(): { store: Stored; writable: boolean } {
   try {
     const p = JSON.parse(readFileSync(filePath(), 'utf8'))
-    if (p && typeof p === 'object' && p.version === 3 && p.files && typeof p.files === 'object' && p.knownClaudeSessions)
+    if (p && typeof p === 'object' && p.version === 4 && p.files && typeof p.files === 'object' && p.knownClaudeSessions)
       return { store: p as Stored, writable: true }
     // Valid JSON carrying an older cache format is STALE, not corrupt: discard and rebuild, so the
     // first scan after an upgrade overwrites it. Treating it as corrupt would flip writable off and
@@ -192,6 +195,7 @@ function claudeRow(rec: Record<string, unknown>): Row | null {
     num(usage['output_tokens']),
     0,
     dedupeKey,
+    num((usage['cache_creation'] as Record<string, unknown> | undefined)?.['ephemeral_1h_input_tokens']),
   ]
 }
 
@@ -200,7 +204,7 @@ function claudeRow(rec: Record<string, unknown>): Row | null {
  *  some CLI versions emit the same delta at more than one lifecycle point, so consecutive
  *  identical deltas collapse to one. Proven against real rollouts both ways: collapsed-sum equals
  *  the file's final `total_token_usage` exactly on paired (2026-02) and unpaired (2026-07) files.
- *  Codex `input_tokens` INCLUDES the cached share; the row stores uncached = input − cached so
+ *  Codex `input_tokens` INCLUDES the cached share; the row stores uncached = input − cached − written so
  *  both engines mean the same thing by each column. Beyond that, token counts are unique within a
  *  rollout and resume appends rather than replays, so rows carry no cross-file dedupe key. */
 async function codexRows(
@@ -238,18 +242,20 @@ async function codexRows(
     }
     const input = num(last['input_tokens'])
     const cached = Math.min(num(last['cached_input_tokens']), input)
+    const written = Math.min(num(last['cache_write_input_tokens']), input - cached)
     // A resumed rollout can replay token counts before this run's first turn_context names a model.
     // Those tokens are real; 'unknown' keeps them counted (it prices as unpriced → tokens-only).
     rows.push([
       hourStartOf(ts),
       state.model || 'unknown',
       '',
-      input - cached,
+      input - cached - written,
       cached,
-      0,
+      written,
       num(last['output_tokens']),
       num(last['reasoning_output_tokens']),
       null,
+      0,
     ])
   }
   return rows
@@ -358,19 +364,20 @@ async function scanOnce(roots: ScanRoot[]): Promise<ScanSummary> {
       if (seen.has(key)) return
       seen.add(key)
     }
-    const [hourStartMs, model, sessionId, uncached, cached, cacheCreation, output, reasoning] = row
+    const [hourStartMs, model, sessionId, uncached, cached, cacheCreation, output, reasoning, , cacheCreation1h] = row
     const isKoda = !rootOrigin && sessionId !== '' && store.knownClaudeSessions[sessionId] !== undefined
     if (isKoda) referenced.add(sessionId)
     const origin: ScanOrigin = rootOrigin ?? (isKoda ? 'koda' : 'outside')
     const day = localDayOf(hourStartMs)
-    const longPrompt = uncached + cached + cacheCreation > LONG_PROMPT_TOKENS
-    const bKey = `${hourStartMs}|${day}|${engine}|${model}|${origin}|${longPrompt}`
+    const promptTier = promptTierOf(uncached + cached + cacheCreation)
+    const bKey = `${hourStartMs}|${day}|${engine}|${model}|${origin}|${promptTier}`
     const b =
       buckets.get(bKey) ??
-      ({ hourStartMs, day, engine, model, origin, longPrompt, uncachedInput: 0, cachedInput: 0, cacheCreation: 0, output: 0, reasoning: 0, records: 0 } as ScanBucket)
+      ({ hourStartMs, day, engine, model, origin, promptTier, uncachedInput: 0, cachedInput: 0, cacheCreation: 0, cacheCreation1h: 0, output: 0, reasoning: 0, records: 0 } as ScanBucket)
     b.uncachedInput += uncached
     b.cachedInput += cached
     b.cacheCreation += cacheCreation
+    b.cacheCreation1h = (b.cacheCreation1h ?? 0) + Math.min(cacheCreation1h, cacheCreation)
     b.output += output
     b.reasoning += reasoning
     b.records += 1

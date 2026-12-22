@@ -314,7 +314,7 @@ const TurnItemView = memo(function TurnItemView({ item }: { item: Entry }) {
             isError={item.isError}
           />
         )
-      return <ToolCard name={item.name} input={item.input} liveOutput={item.liveOutput} result={item.result} isError={item.isError} />
+      return <ToolCard name={item.name} input={item.input} elapsedSeconds={item.elapsedSeconds} liveOutput={item.liveOutput} result={item.result} isError={item.isError} />
     case 'thinking':
       return <ThinkingIndicator estimatedTokens={item.estimatedTokens} active={item.active} />
     case 'tasklist':

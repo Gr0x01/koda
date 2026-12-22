@@ -10,6 +10,63 @@ notes and the in-app "What's New" popup. The public `/changelog` page mirrors it
 
 ## [Unreleased]
 
+## [0.1.25] - 2026-12-21
+
+### Changed
+
+- Pages open in Preview. When Claude or Codex makes or edits an HTML page, or you click one it links,
+  it opens in Preview with its images and scripts working, instead of as a bare file. While a preview
+  is running, the agent's code edits keep the running result in front and leave the changes one tab
+  away.
+- Koda shows dollar costs for Claude Opus 5.6 and Sonnet 5.6, and the model picker now recommends Opus
+  instead of Fable.
+- Claude decides how many helpers it runs at once. Koda no longer adds its own lower limit.
+- Codex web searches and image views appear in the conversation, and long-running Claude tools show how
+  long they have been going.
+
+### Removed
+
+- Mini apps are gone. Koda no longer turns a project into a hosted app with its own screen, and the
+  agent treats a tool you want to keep using as an ordinary project you can open in Preview.
+
+### Fixed
+
+- Codex stays signed in. Koda now keeps its own ChatGPT sign-in for Codex, separate from the `codex`
+  terminal command, so signing in or out in one no longer signs you out of the other. Sign in to Codex
+  once in Koda's settings after updating.
+- Open Claude chats go back to your subscription on the next message after you switch to it, or when
+  paid API-key billing ends. Before, a chat that was already open could keep spending on your API key.
+  Reaching your API spending limit now shows a clear message.
+- Cost figures are corrected. From this version on, the footer's API cost for Claude no longer counts a
+  chat's earlier turns again on every new message. The Usage page now prices Claude's one-hour cache
+  and very long Codex requests at their real, higher rates, so its totals may go up.
+- Reaching a usage limit on one Claude model no longer switches your whole account to paid API-key
+  billing. Other models keep using your subscription. If an API key is refused because of its
+  workspace, Koda now points you to the key settings.
+- The footer tracks today's Claude and Codex API-key usage separately from subscription usage. Codex
+  estimates include current GPT-6 Sol and Astra prices, and models without a price Koda can verify show token
+  counts.
+- Documents in big projects show up faster.
+- Auto no longer stops to ask about ordinary commands that mention a folder with "koda" in its name
+  and some other Mac app. Changes to Koda's own app still ask first.
+- The button that takes you back to the latest message is smaller, no longer flashes back while the
+  chat is still moving, and reaches the end even when the agent is still writing.
+
+## [0.1.24] - 2026-11-10
+
+### Fixed
+
+- A chat no longer gets stuck saying a turn is already running. Late Codex updates from a finished
+  turn no longer make the chat look busy or block your next message, and a message that fails while
+  Koda prepares it can be sent again right away without restarting.
+- Claude helpers no longer stop at Koda's 12-step investigation or 30-step implementation limits.
+  Longer delegated jobs keep working without you asking them to continue.
+- In the Agents view, a running agent's stop button no longer covers its status text, and the
+  header fits on one line so the agents show without scrolling. An open agent shows what it is
+  doing instead of "Starting" while it already works.
+- Usage now shows what Claude Fable 5.2 costs, at its lower $8/$40 price, instead of only its
+  token counts.
+
 ## [0.1.23] - 2026-10-30
 
 ### Changed
@@ -884,7 +941,9 @@ _First versioned build — the baseline the auto-updater ships from._
 - Settings now shows the Koda version, the bundled Claude engine version, and a
   "Check for updates" button.
 
-[Unreleased]: https://github.com/Gr0x01/koda/compare/v0.1.23...HEAD
+[Unreleased]: https://github.com/Gr0x01/koda/compare/v0.1.25...HEAD
+[0.1.25]: https://github.com/Gr0x01/koda/releases/tag/v0.1.25
+[0.1.24]: https://github.com/Gr0x01/koda/releases/tag/v0.1.24
 [0.1.23]: https://github.com/Gr0x01/koda/releases/tag/v0.1.23
 [0.1.22]: https://github.com/Gr0x01/koda/releases/tag/v0.1.22
 [0.1.21]: https://github.com/Gr0x01/koda/releases/tag/v0.1.21
