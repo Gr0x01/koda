@@ -11,10 +11,12 @@ import {
   loadRemEnabled,
   loadSessionAgentRole,
   loadSettings,
+  resetSettings,
   settingsHealth,
   updateSettings,
 } from './settings'
 import { log } from './logger'
+import { DockIconSchema, KodaSettingsPatchSchema } from '@shared/ipc'
 
 // The electron stub points getPath('userData') at tmpdir() (see test/electron-stub.ts).
 const settingsFile = join(tmpdir(), 'koda-settings.json')
@@ -293,5 +295,34 @@ describe('the corrupt-settings warning does not flood the log it exists to be fo
     loadSettings()
 
     expect(warn.mock.calls.filter(([, msg]) => String(msg).includes('present but invalid'))).toHaveLength(2)
+  })
+})
+
+describe('Dock icon', () => {
+  it('defaults old installs to Sorbet and preserves the choice through unrelated writes', () => {
+    writeFileSync(settingsFile, '{}')
+    expect(loadSettings().dockIcon).toBe('Sorbet')
+    for (const dockIcon of DockIconSchema.options) {
+      updateSettings({ dockIcon })
+      expect(loadSettings().dockIcon).toBe(dockIcon)
+    }
+    expect(updateSettings({ notificationsEnabled: false }).dockIcon).toBe('Original')
+    expect(resetSettings().dockIcon).toBe('Sorbet')
+  })
+
+  it('rejects arbitrary paths at IPC and recovers an invalid saved choice', () => {
+    const invalid = { dockIcon: '../outside' }
+    expect(KodaSettingsPatchSchema.safeParse(invalid).success).toBe(false)
+    writeFileSync(settingsFile, JSON.stringify(invalid))
+    expect(loadSettings().dockIcon).toBe('Sorbet')
+  })
+
+  it('ships a full-size icon per choice and uses the same Sorbet image for Finder', () => {
+    const icons = join(__dirname, '../renderer/public/dock-icons')
+    for (const name of DockIconSchema.options) {
+      const png = readFileSync(join(icons, name + '.png'))
+      expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([1024, 1024])
+    }
+    expect(readFileSync(join(icons, 'Sorbet.png')).equals(readFileSync(join(__dirname, '../../build/icon.png')))).toBe(true)
   })
 })

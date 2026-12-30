@@ -36,7 +36,7 @@ import {
   codexMcpServers,
   codexSkillNames,
 } from '@shared/session-capabilities'
-import type { EngineSession, EventSink, TurnImage } from './adapter'
+import type { EngineSession, EventSink, SteerSettled, TurnImage } from './adapter'
 import { buildCodexTurnSteering } from './codex-steering'
 import { resolveEnginePath } from './binary'
 import { buildEngineEnv, type EngineEnvOptions } from './env'
@@ -105,6 +105,8 @@ export interface CodexSessionOpts {
    *  the rules the model was steered under — the new mode reaches it on the next turn, which is exactly
    *  what the block's supersession text promises. */
   onTurnSteered?: (mode: ApprovalMode) => void
+  /** The fate of a message handed to the running turn (EngineSession.steer). */
+  onSteerSettled?: SteerSettled
 }
 
 /**
@@ -151,6 +153,14 @@ export function startCodexSession(onEvent: EventSink, opts: CodexSessionOpts): E
  * X", which mislabeled every normal Codex turn as "TURN ENDED EARLY — COMPLETED". Only a genuine
  * `failed` surfaces a notice; an `interrupted` turn is a benign stop (the user knows they stopped it).
  */
+/** The user's own words and images as Codex input items. */
+function userInput(text: string, images?: TurnImage[]): unknown[] {
+  return [
+    ...(text ? [{ type: 'text', text, text_elements: [] }] : []),
+    ...(images ?? []).map((img) => ({ type: 'image', url: `data:${img.mediaType};base64,${img.dataBase64}` })),
+  ]
+}
+
 function normalizeTurnStatus(status?: string): string | undefined {
   return status === 'failed' ? 'error_during_execution' : undefined
 }
@@ -242,15 +252,12 @@ export function mcpElicitationResponse(accepted: boolean): McpElicitationRespons
  * JSON-RPC messages this driver ignores ON PURPOSE, so the unmapped log stays signal. Anything not
  * here and not translated below is logged — that is the "never silently swallowed" contract.
  *  - reasoning items: already carried live by the reasoning deltas.
- *  - userMessage items: Koda's own turn echoed back.
  *  - `item/started/agentMessage`: the finalized `completed` item is the block Koda renders.
  *  - the acked server requests (time, attestation, token refresh): answers, not events.
  */
 const DELIBERATELY_IGNORED = new Set([
   'item/started/reasoning',
   'item/completed/reasoning',
-  'item/started/userMessage',
-  'item/completed/userMessage',
   'item/started/agentMessage',
   'item/started/contextCompaction',
   'item/started/collabAgentToolCall',
@@ -352,6 +359,14 @@ class CodexSession implements EngineSession {
    *  runs, and a turn must be held to the rules its own block gave the model. Same lifecycle as the
    *  gate's pin — set as the turn goes out, cleared when it ends. */
   private steeredTurnMode: ApprovalMode | null = null
+  /** A `turn/start` is out and its turn id has not arrived. */
+  private turnStarting = false
+  /** Messages for the running turn: `unsent` until there is a turn id to address, then `sent` until the
+   *  thread shows them as a user item. */
+  private readonly steers = new Map<string, { input: unknown[]; sent: boolean }>()
+  /** The lead's reply as streamed so far. A steer makes Codex abandon it without ever completing the
+   *  item, so this is the only copy of what the user already read. */
+  private openReply: { id: string; text: string } | null = null
   /** The model Codex actually resolved for this thread — the runtime-identity footer's honest answer. */
   private activeModel = ''
 
@@ -375,6 +390,10 @@ class CodexSession implements EngineSession {
       'check_for_update_on_startup=false',
       '-c',
       `tool_output_token_limit=${CODEX_TOOL_OUTPUT_TOKEN_LIMIT}`,
+      // Codex 0.176 began listing skills by name and path only. Playbook descriptions carry the "use
+      // this when" and "do not use for" cues, so without them the model picks by name alone.
+      '-c',
+      'features.omit_skill_descriptions=false',
     ]
     if (opts.skillConfig?.length) {
       const entries = opts.skillConfig
@@ -589,6 +608,51 @@ class CodexSession implements EngineSession {
     return this.doTurn(text, images)
   }
 
+  steer(steerId: string, text: string, images?: TurnImage[]): boolean {
+    // A first message can still be waiting on the handshake; this one follows it once that turn exists.
+    const turnAhead = !!this.currentTurnId || this.turnStarting || this.turnQueue.some((turn) => turn !== 'compact')
+    if (this.disposed || this.closed || !turnAhead) return false
+    // No steering block: the running turn keeps the posture it was started with (steeredTurnMode).
+    this.steers.set(steerId, { input: userInput(text, images), sent: false })
+    this.flushSteers()
+    return true
+  }
+
+  withdrawSteer(steerId: string): boolean {
+    const steer = this.steers.get(steerId)
+    if (!steer || this.disposed || this.closed) return false
+    // Once sent, Codex has no way to take it back. It is in the thread within moments; if the turn ends
+    // first, settleTurnSteers reports it untaken.
+    if (!steer.sent) this.settleSteer(steerId, false)
+    return true
+  }
+
+  private flushSteers(): void {
+    if (!this.currentTurnId) return
+    for (const [steerId, steer] of this.steers) {
+      if (steer.sent) continue
+      steer.sent = true
+      this.rpc('turn/steer', {
+        threadId: this.threadId,
+        expectedTurnId: this.currentTurnId,
+        clientUserMessageId: steerId,
+        input: steer.input,
+      }).catch((err) => {
+        log.warn('codex', 'turn/steer refused', err instanceof Error ? err.message : err)
+        this.settleSteer(steerId, false)
+      })
+    }
+  }
+
+  private settleSteer(steerId: string, taken: boolean): void {
+    if (this.steers.delete(steerId)) this.opts.onSteerSettled?.(steerId, taken)
+  }
+
+  /** The turn is over. Anything it never showed as a user item went unanswered, so hand it back. */
+  private settleTurnSteers(): void {
+    for (const steerId of [...this.steers.keys()]) this.settleSteer(steerId, false)
+  }
+
   /**
    * The session's posture changed. Nothing is sent now — the next turn re-renders the steering block
    * from this value, which is the whole point of turn-scoped delivery: no respawn, no lost context,
@@ -620,18 +684,21 @@ class CodexSession implements EngineSession {
         }),
         text_elements: [],
       },
-      { type: 'text', text, text_elements: [] },
+      ...userInput(text, images),
     ]
     // Report the mode this turn was steered with, BEFORE the turn goes out: the fence that judges
     // this turn's tool calls must be the one the model was just told about, even if the user flips
     // posture a second later while it runs.
     this.opts.onTurnSteered?.(steered)
-    for (const img of images ?? []) {
-      input.push({ type: 'image', url: `data:${img.mediaType};base64,${img.dataBase64}` })
-    }
+    this.turnStarting = true
+    this.openReply = null
     this.rpc('turn/start', { threadId: this.threadId, input }).then((res) => {
       const turnId = (res as { turn?: { id?: string } })?.turn?.id
-      if (turnId && !this.completedTurnIds.has(turnId)) this.currentTurnId = turnId
+      if (turnId && !this.completedTurnIds.has(turnId)) {
+        this.currentTurnId = turnId
+        this.turnStarting = false
+        this.flushSteers()
+      }
     }, this.turnRejected)
     return true
   }
@@ -654,7 +721,9 @@ class CodexSession implements EngineSession {
   private readonly turnRejected = (err: Error): void => {
     // No turn is running, so nothing is owed the block's rules until the next one goes out.
     this.steeredTurnMode = null
+    this.turnStarting = false
     if (this.disposed) return
+    this.settleTurnSteers()
     const message = `turn failed: ${err.message}`
     this.emit({
       type: 'EngineError',
@@ -806,6 +875,8 @@ class CodexSession implements EngineSession {
         // Child deltas have no parentToolUseId in the normalized protocol. Their finalized block below
         // carries the relationship, so ignore only the live delta instead of painting it as the lead.
         if (eventThreadId && eventThreadId !== this.threadId) break
+        if (this.openReply?.id !== String(p.itemId ?? '')) this.openReply = { id: String(p.itemId ?? ''), text: '' }
+        this.openReply.text += String(p.delta ?? '')
         this.emit({ type: 'AssistantDelta', sessionId: this.id, text: String(p.delta ?? '') })
         break
       case 'item/reasoning/textDelta':
@@ -874,6 +945,8 @@ class CodexSession implements EngineSession {
         }
         if (eventThreadId && eventThreadId !== this.threadId) break
         this.currentTurnId = turnId || this.currentTurnId
+        this.turnStarting = false
+        this.flushSteers()
         break
       }
       case 'turn/completed': {
@@ -889,6 +962,8 @@ class CodexSession implements EngineSession {
             this.completedTurnIds.delete(this.completedTurnIds.values().next().value!)
         }
         this.currentTurnId = null
+        this.turnStarting = false
+        this.openReply = null
         // A completed turn is what makes this thread worth reattaching to, so the cursor moves with it.
         this.turns += 1
         this.emitResumeCursor()
@@ -900,6 +975,7 @@ class CodexSession implements EngineSession {
         })
         // Turn boundary: the live posture is the truth again, and the next turn's block will say so.
         this.steeredTurnMode = null
+        this.settleTurnSteers()
         // Refresh the account windows now that the turn spent tokens — the sparse `updated` push often
         // doesn't fire per turn, so an active read is what actually keeps the 5-hour gauge climbing.
         this.refreshRateLimits()
@@ -1016,9 +1092,23 @@ class CodexSession implements EngineSession {
               const childThreadId = this.childThreadForLaunch(parentToolUseId)
               if (childThreadId) this.childFinalText.set(childThreadId, markdown)
             }
-          } else this.emit({ type: 'AssistantBlock', sessionId: this.id, markdown })
+          } else {
+            this.openReply = null
+            this.emit({ type: 'AssistantBlock', sessionId: this.id, markdown })
+          }
         }
         break
+      case 'userMessage': {
+        const steerId = typeof item.clientId === 'string' ? item.clientId : ''
+        if (parentToolUseId || !this.steers.has(steerId)) break
+        // Close the abandoned reply first, so what the user already read stays above their message
+        // instead of running into the reply that replaces it.
+        if (this.openReply?.text.trim())
+          this.emit({ type: 'AssistantBlock', sessionId: this.id, markdown: this.openReply.text })
+        this.openReply = null
+        this.settleSteer(steerId, true)
+        break
+      }
       case 'contextCompaction':
         if (!parentToolUseId && phase === 'completed') this.emitCompaction()
         break

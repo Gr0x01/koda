@@ -3392,7 +3392,7 @@ describe('remote replay identity after an archive restore', () => {
       })).toBe(true)
       if (warm) mgr.loadSessionsForProject(project)
       vi.spyOn(mgr, 'remoteHistory').mockReturnValue([
-        { id: sessionId, label, projectPath: project, projectName: 'project', updatedAt: 0 },
+        { id: sessionId, label, projectPath: project, projectName: 'project', updatedAt: 0, engineId: 'claude' },
       ])
       const start = vi.spyOn(mgr, 'start').mockResolvedValue({ sessionId, cwd: checkout })
       await mgr.resumeRemote(sessionId, project)
@@ -4989,6 +4989,142 @@ describe('queued-send delivery', () => {
     expect(mgr.queuedTurns.has('chat')).toBe(false)
     // The same id carrying a DIFFERENT payload is a client bug — rejected.
     expect(() => mgr.queueTurn('chat', 'other', 'other', undefined, 'a1', 'phone')).toThrow('already used')
+  })
+
+  describe('into a running turn', () => {
+    type Steerable = {
+      acceptedTurns: Map<string, unknown>
+      settleSteer: (sessionId: string, steerId: string, taken: boolean) => void
+      releaseSteersFromOldProcess: (sessionId: string) => void
+    }
+    function running(cwd?: string) {
+      const { mgr, send } = queueManager(cwd)
+      const calls: string[] = []
+      const steer = vi.fn((_id: string, text: string, _images?: unknown[]) => {
+        calls.push(`steer ${text}`)
+        return true
+      })
+      const withdrawSteer = vi.fn((_id: string) => {
+        calls.push('withdraw')
+        return true
+      })
+      mgr.sessions.set('chat', {
+        sendTurn: vi.fn(() => true),
+        interrupt: vi.fn(() => calls.push('interrupt')),
+        steer,
+        withdrawSteer,
+      } as never)
+      mgr.sendTurn = vi.fn().mockResolvedValue({ status: 'accepted' })
+      mgr.working.add('chat')
+      const inner = mgr as unknown as Steerable
+      const bubbles = () =>
+        send.mock.calls.filter((c) => c[0] === IpcChannels.engineEvent).map((c) => c[2]).filter((e) => e.type === 'QueuedTurnCleared')
+      return { mgr, inner, steer, withdrawSteer, calls, cleared: bubbles, idOf: (n: number) => steer.mock.calls[n][0] }
+    }
+
+    it('hands the message over at once and keeps it until the engine says the agent has it', async () => {
+      const { mgr, inner, steer, cleared, idOf } = running()
+      mgr.queueTurn('chat', 'ENGINE: use blue', 'use blue', [{ mediaType: 'image/png', dataBase64: 'A' }])
+      expect(steer).toHaveBeenCalledWith(expect.any(String), 'ENGINE: use blue', [{ mediaType: 'image/png', dataBase64: 'A' }])
+      expect(mgr.queuedTurns.has('chat')).toBe(true)
+      expect(cleared()).toEqual([])
+
+      inner.settleSteer('chat', idOf(0), true)
+      expect(mgr.queuedTurns.has('chat')).toBe(false)
+      expect(cleared()).toEqual([expect.objectContaining({ reason: 'delivered' })])
+      mgr.forward({ type: 'TurnComplete', sessionId: 'chat', stopReason: 'success' })
+      await flush()
+      expect(mgr.sendTurn).not.toHaveBeenCalled() // never a second copy
+    })
+
+    it('takes messages back before Stop reaches the engine, and returns only what the agent never saw', async () => {
+      const { mgr, inner, calls, cleared, idOf } = running()
+      mgr.queueTurn('chat', 'one', 'one')
+      mgr.queueTurn('chat', 'two', 'two')
+      await mgr.interrupt('chat')
+      expect(calls).toEqual(['steer one', 'steer two', 'withdraw', 'withdraw', 'interrupt'])
+
+      inner.settleSteer('chat', idOf(1), false)
+      inner.settleSteer('chat', idOf(0), true)
+      await flush()
+      expect(cleared()).toEqual([
+        expect.objectContaining({ reason: 'returned', segments: [{ text: 'two', origin: 'desktop' }] }),
+        expect.objectContaining({ reason: 'delivered' }),
+      ])
+      expect(mgr.queuedTurns.has('chat')).toBe(false)
+      expect(mgr.sendTurn).not.toHaveBeenCalled()
+    })
+
+    it('sends a refused message as the next turn instead of offering it again', async () => {
+      const { mgr, inner, steer, idOf } = running()
+      mgr.queueTurn('chat', 'later then', 'later then')
+      inner.settleSteer('chat', idOf(0), false)
+      await flush()
+      expect(steer).toHaveBeenCalledTimes(1)
+      expect(mgr.sendTurn).not.toHaveBeenCalled()
+      mgr.forward({ type: 'TurnComplete', sessionId: 'chat', stopReason: 'success' })
+      await flush()
+      expect(mgr.sendTurn).toHaveBeenCalledWith('chat', 'later then', undefined, 'local', { queued: true })
+    })
+
+    it('waits behind an unanswered prompt, then joins the same turn', async () => {
+      const { mgr, steer } = running()
+      mgr.gate.pendingRequests = vi.fn(() => [{ requestId: 'r' }])
+      mgr.gate.resolve = vi.fn(() => 'chat')
+      mgr.queueTurn('chat', 'and this', 'and this')
+      expect(steer).not.toHaveBeenCalled()
+      mgr.gate.pendingRequests = vi.fn(() => [])
+      mgr.resolveApproval('r', { kind: 'allow' })
+      await flush()
+      expect(steer).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps the order typed when an earlier message has a document to save first', async () => {
+      const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'koda-steer-order-')))
+      const { mgr, calls } = running(cwd)
+      try {
+        mgr.queueTurn('chat', 'spec', 'spec', [{ mediaType: 'application/pdf', dataBase64: 'AAAA', name: 'spec.pdf' }])
+        mgr.queueTurn('chat', 'only section 2', 'only section 2')
+        expect(calls).toEqual([])
+        await vi.waitFor(() => expect(calls).toHaveLength(2))
+        expect(calls[0]).toMatch(/^steer spec\n\n[\s\S]*\.pdf/)
+        expect(calls[1]).toBe('steer only section 2')
+      } finally {
+        rmSync(cwd, { recursive: true, force: true })
+      }
+    })
+
+    it('tells the phone what to draw, and clears an error the agent has moved past', () => {
+      const { mgr, inner, idOf, cleared } = running()
+      const m = mgr as unknown as { remoteAttached: Set<string>; terminalAttention: Map<string, unknown> }
+      m.remoteAttached.add('chat')
+      m.terminalAttention.set('chat', { kind: 'error', revision: 'r' })
+      mgr.queueTurn('chat', 'ENGINE: use blue', 'use blue')
+      inner.settleSteer('chat', idOf(0), true)
+      expect(cleared()[0].userTurn).toEqual({ text: 'use blue', hadAttachments: false, replaySeq: expect.any(Number) })
+      expect(m.terminalAttention.has('chat')).toBe(false)
+    })
+
+    it('never joins a compaction', () => {
+      const { mgr, inner, steer } = running()
+      inner.acceptedTurns.set('chat', { generation: 1, cancelled: false, compact: true, session: mgr.sessions.get('chat') })
+      mgr.queueTurn('chat', 'hold this', 'hold this')
+      expect(steer).not.toHaveBeenCalled()
+      expect(mgr.queuedTurns.has('chat')).toBe(true)
+    })
+
+    it('offers the message again after the process holding it is replaced, ignoring the old answer', async () => {
+      const { mgr, inner, steer, idOf, cleared } = running()
+      mgr.queueTurn('chat', 'survive', 'survive')
+      inner.releaseSteersFromOldProcess('chat')
+      inner.settleSteer('chat', idOf(0), true)
+      expect(cleared()).toEqual([])
+      mgr.gate.resolve = vi.fn(() => 'chat')
+      mgr.resolveApproval('r', { kind: 'allow' })
+      await flush()
+      expect(steer).toHaveBeenCalledTimes(2)
+      expect(idOf(1)).not.toBe(idOf(0))
+    })
   })
 
   it('bumps a monotonic slot revision on every mutation (finding 6)', () => {

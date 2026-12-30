@@ -398,9 +398,9 @@ async function setup(opts: CodexHomeSetupRequest): Promise<void> {
   const run = (args: string[]) => execFileP(bin, args, { env, timeout: 30_000 })
   await run(['plugin', 'marketplace', 'add', srcRoot])
   await run(['plugin', 'add', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`])
-  // A same-version cache written before the mini-app playbooks were removed may still hold them, and the
-  // old per-path disable no longer exists, so delete them rather than trust `plugin add` to prune.
-  for (const retired of ['create-mini-app', 'app-data']) {
+  // A same-version cache may still hold playbooks removed since it was written, and the old per-path
+  // disable no longer exists, so delete them rather than trust `plugin add` to prune.
+  for (const retired of ['create-mini-app', 'app-data', 'verify']) {
     rmSync(join(home, 'plugins', 'cache', MARKETPLACE_NAME, PLUGIN_NAME, opts.appVersion, 'skills', retired), {
       recursive: true,
       force: true,

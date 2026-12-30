@@ -21,6 +21,8 @@ import {
 } from './session-store'
 import type { WindowBounds } from './session-store'
 import { initLogger, log } from './logger'
+import { applyDockIcon } from './dock-icon'
+import { loadDockIcon } from './settings'
 import {
   registerPreviewScheme,
   registerPreviewProtocol,
@@ -500,6 +502,7 @@ if (!isPrimaryInstance) {
 app.whenReady().then(async () => {
   if (!isPrimaryInstance) return // quitting — don't boot services underneath the running instance
   initLogger() // open the run's log file + crash traps before anything can fail
+  applyDockIcon(loadDockIcon())
   startSuspensionWatchdog() // so a socket-drop diagnosis can say "the process was stopped", not guess
   // Power/focus signals for the non-essential background probes. Must be after ready (powerMonitor is
   // unusable before it) and before anything that registers a probe, so the first tick is already governed.

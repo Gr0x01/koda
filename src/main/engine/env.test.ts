@@ -7,5 +7,6 @@ describe('Claude delegation environment', () => {
     expect(env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).toBeUndefined()
     expect(env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS).toBeUndefined()
     expect(env.CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH).toBe('1')
+    expect(env.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1')
   })
 })

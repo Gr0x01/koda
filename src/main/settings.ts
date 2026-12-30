@@ -22,6 +22,8 @@ import {
   BillingModeSchema,
   CodexBillingModeSchema,
   clampLayout,
+  DEFAULT_DOCK_ICON,
+  DockIconSchema,
   EngineIdSchema,
   ImageDetailSchema,
   TextGenerationModelSchema,
@@ -448,8 +450,13 @@ function loadCodexBillingMode(): CodexBillingMode {
   return parsed.success ? parsed.data : 'subscription'
 }
 
+export function loadDockIcon(): KodaSettings['dockIcon'] {
+  return DockIconSchema.safeParse(readSettings().dockIcon).data ?? DEFAULT_DOCK_ICON
+}
+
 export function loadSettings(): KodaSettings {
   return {
+    dockIcon: loadDockIcon(),
     defaultApprovalMode: loadApprovalMode(),
     assistEnabled: loadAssistEnabled(),
     textGenerationModel: loadTextGenerationModel(),
@@ -489,6 +496,7 @@ export function resetSettings(): KodaSettings {
  *  (it's a per-session, spawn-time mode), so it's coerced to 'auto' here as well as on read. */
 export function updateSettings(patch: Partial<KodaSettings>): KodaSettings {
   const next = readSettings()
+  if (patch.dockIcon !== undefined) next.dockIcon = patch.dockIcon
   if (patch.defaultApprovalMode !== undefined)
     next.approvalMode = patch.defaultApprovalMode === 'plan' ? 'auto' : patch.defaultApprovalMode
   if (patch.assistEnabled !== undefined) {

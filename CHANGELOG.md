@@ -10,6 +10,35 @@ notes and the in-app "What's New" popup. The public `/changelog` page mirrors it
 
 ## [Unreleased]
 
+## [0.1.26] - 2026-12-29
+
+### Added
+
+- Choose Koda’s Dock icon in Settings → Appearance. Sorbet is the new default, and the original blue K is still available.
+
+### Changed
+
+- Send a message while the agent is working and it gets it right away. The agent picks it up after the
+  step it is on, so you can correct it mid-task. Messages used to wait for the whole turn to end. Stop
+  gives back anything the agent has not seen yet.
+- When the agent says something is fixed, the fix is in your project. Finished, tested work used to sit
+  on a side branch until you approved a merge. The agent still asks first when a change is big or risky.
+- Before calling work done, the agent goes back through everything you asked for and finishes what is
+  missing.
+- Claude and Codex share one project memory. In Koda, Claude no longer keeps a second set of notes that
+  Codex and your project folder never saw. CLAUDE.md still loads, and `claude` in a terminal is
+  unchanged. Anything Claude saved there stays on your Mac but no longer loads in Koda.
+- When you say "from now on", the agent saves it in your project guide, which every new chat reads.
+- Claude and Codex are told to finish the whole job instead of cutting corners because it would take a
+  person a long time, and to give time estimates for their own work at their own speed.
+
+### Fixed
+
+- The plan usage percentage drops when Claude or Codex resets your limit early. It used to stay at the
+  old number until the scheduled reset day.
+- Codex sees what each Koda playbook is for again, so it opens the right one more often. Recent Codex
+  versions had started showing it only their names.
+
 ## [0.1.25] - 2026-12-21
 
 ### Changed
@@ -941,7 +970,8 @@ _First versioned build — the baseline the auto-updater ships from._
 - Settings now shows the Koda version, the bundled Claude engine version, and a
   "Check for updates" button.
 
-[Unreleased]: https://github.com/Gr0x01/koda/compare/v0.1.25...HEAD
+[Unreleased]: https://github.com/Gr0x01/koda/compare/v0.1.26...HEAD
+[0.1.26]: https://github.com/Gr0x01/koda/releases/tag/v0.1.26
 [0.1.25]: https://github.com/Gr0x01/koda/releases/tag/v0.1.25
 [0.1.24]: https://github.com/Gr0x01/koda/releases/tag/v0.1.24
 [0.1.23]: https://github.com/Gr0x01/koda/releases/tag/v0.1.23

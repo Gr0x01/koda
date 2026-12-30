@@ -1,6 +1,6 @@
 ---
 name: memory
-description: Retrieve or maintain durable project context in `.koda/memory/`. Use when a task depends on the project's current focus, prior decisions, architecture, known constraints, or pending work; when writing a lasting decision or lesson for a future session; when updating the tiny project card; or when asked to tidy memory. Do not load the full memory library for generic conversation.
+description: Retrieve or maintain durable project context in `.koda/memory/`. Use when a task depends on the project's current focus, prior decisions, architecture, known constraints, or pending work; when writing a lasting decision or lesson for a future session; when the user asks you to remember something or states a lasting preference ("from now on", "always", "never"); when updating the tiny project card; or when asked to tidy memory. Do not load the full memory library for generic conversation.
 user-invocable: false
 ---
 
@@ -42,6 +42,7 @@ The `description` is what powers orientation — keep it a tight one-liner; it's
 **What the next session can find.** The project card is automatic; `MEMORY.md`, `active-context.md`, and every topic note are opt-in. The card points to the first two, and the index points to the rest. This decides *where* a thing goes, not just *whether* to write it:
 
 - Something the next session must **act on** — a handoff, an open problem to pick up, an approach you just reverted so nobody rebuilds it — must be *reachable* from `active-context.md`. Reachable, not necessarily *inside* it: a single loose item sits inline, but a growing list of pending work (built-but-unverified, awaiting-deploy, open decisions) goes in its own on-demand note with a one-line pointer here. The card's `Now` line signals when current context matters; the detail stays on demand.
+- A standing preference for how to work in this project ("always show prices in euros", "keep replies short") goes in the project guide, because both engines load it every session: `CLAUDE.md`, or `AGENTS.md` when that is the guide the other one points to. One line, in the user's words. Kept only in a note, it is a preference the next session will not see.
 - A topic fact (how a subsystem works, a decision, a gotcha) belongs in its own note — but it's invisible until an index line leads there. So writing the note isn't done until its `MEMORY.md` line exists and its hook tells the reader why they'd open it. Detail in a note + a pointer in `active-context.md` or the index is the pattern; detail in a note *alone* is a fact nobody will find.
 
 **When to write a note.** Capture what should outlast the session: how a part of the project works, a decision and *why*, a constraint, a gotcha you hit and how you got past it. Skip transient task state, and skip anything already obvious from the code or git history — memory is for what you can't re-derive by looking. Uncommitted changes on the current branch are in that bucket: git status already shows them, so "needs committing" is not a memory entry. Work the user *can't* see from where they sit — parked on a side branch or worktree, or built but not yet deployed — is what earns a line.

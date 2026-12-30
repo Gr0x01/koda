@@ -14,7 +14,8 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
-    include: ['test/engine-contract/**/*.test.ts'],
+    include: ['test/engine-contract/**/*.test.ts', 'test/pack-behavior/**/*.test.ts'],
+    maxConcurrency: Number(process.env.KODA_BEHAVIOR_CONCURRENCY || 3),
     testTimeout: 120_000,
     hookTimeout: 60_000,
     fileParallelism: false,

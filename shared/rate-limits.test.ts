@@ -46,11 +46,21 @@ describe('rate-limit reconciler', () => {
     expect(reconcileRateLimitWindows({ five_hour: snapshot }, nextWindow).windows.five_hour.resetsAt).toBe(3_000)
   })
 
-  it('does not let a newer Codex snapshot move backwards inside the same reset window', () => {
+  it('ignores a lower snapshot that raced a higher one inside the same reset window', () => {
     const current = window({ usedPercent: 13, observedAt: 200, source: 'snapshot' })
     const raced = window({ usedPercent: 12, observedAt: 300, source: 'snapshot' })
 
     expect(reconcileRateLimitWindows({ five_hour: current }, raced).windows.five_hour.usedPercent).toBe(13)
+  })
+
+  it('accepts a lower snapshot when the provider zeroes usage without moving the reset date', () => {
+    const current = window({ usedPercent: 100, status: 'rejected', observedAt: 200, source: 'snapshot' })
+    const zeroed = window({ usedPercent: 0, observedAt: 200 + 5 * 60_000, source: 'snapshot' })
+
+    const result = reconcileRateLimitWindows({ five_hour: current }, zeroed)
+
+    expect(result.accepted).toBe(true)
+    expect(result.windows.five_hour).toMatchObject({ usedPercent: 0, status: 'allowed' })
   })
 
   it('rejects an older observation and applies authoritative pruning only with an accepted update', () => {

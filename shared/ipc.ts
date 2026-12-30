@@ -782,8 +782,8 @@ export const ImageAttachmentSchema = z.object({
 })
 export type ImageAttachment = z.infer<typeof ImageAttachmentSchema>
 
-/** Queued-send (both engines, above the driver): a session holds one human message waiting to go out
- *  the instant its running turn ends. Emitted whenever the single slot is set or appended to. `text` is
+/** Queued-send (both engines, above the driver): a session holds one human message the running turn has
+ *  not picked up yet. Emitted whenever the single slot is set or appended to. `text` is
  *  the full queued message (the renderer truncates it for the chip); `attachmentCount` drives the chip
  *  without shipping bytes on every keystroke — the exact attachments ride only the returned clear. */
 export const QueuedTurnUpdatedSchema = z.object({
@@ -800,8 +800,8 @@ export const QueuedTurnUpdatedSchema = z.object({
 export const QueuedHeadSchema = z.enum(['desktop', 'phone'])
 export type QueuedHead = z.infer<typeof QueuedHeadSchema>
 
-/** The queued slot emptied. `delivered` = the turn ended and the message was dispatched as a normal
- *  human turn (its bubble arrives over the ordinary remote-user-turn echo, so nothing to restore).
+/** The queued slot emptied. `delivered` = the agent has the message, inside the running turn or as
+ *  the next one (its bubble arrives over the ordinary remote-user-turn echo, so nothing to restore).
  *  `returned` = it came back to the composer (Stop, cancel, or a failed dispatch) and carries the per-head
  *  SEGMENTS (each with the raw display words + its origin) so each composer restores only its own; `failed`
  *  + `message` mark the dispatch-error case so the renderer raises its retryable banner. A Stop/cancel
@@ -811,6 +811,16 @@ export const QueuedTurnClearedSchema = z.object({
   sessionId: z.string(),
   reason: z.enum(['delivered', 'returned']),
   revision: z.number().int().nonnegative(),
+  /** Delivered only: the row to draw. The live stream carries no user rows, and a phone that is receiving
+   *  the reply ignores transcript pulls, so without this the words vanish with the chip. */
+  userTurn: z
+    .object({
+      text: z.string(),
+      hadAttachments: z.boolean(),
+      attachments: z.array(z.object({ mediaType: z.string(), name: z.string().optional() })).optional(),
+      replaySeq: z.number().int().positive().optional(),
+    })
+    .optional(),
   segments: z
     .array(
       z.object({
@@ -1250,7 +1260,7 @@ export const SendTurnRequestSchema = z
   })
 export type SendTurnRequest = z.infer<typeof SendTurnRequestSchema>
 
-/** Queue a human message to send the instant this session's running turn ends (queued-send). `text` is
+/** Send a human message while this session's turn is running (queued-send). `text` is
  *  the ENGINE text (mentions expanded, active-file and scratch notes baked in — the same preflight a live
  *  send runs); `displayText` is the raw words the user typed, shown on the chip, the delivered bubble, and
  *  restored to the composer on a return. Distinct exactly the way `send()` keeps sentText vs the visible
@@ -1263,7 +1273,7 @@ export const QueueTurnRequestSchema = z
     images: z.array(ImageAttachmentSchema).optional(),
   })
   .refine((r) => r.text.trim().length > 0 || (r.images?.length ?? 0) > 0, {
-    message: 'a queued turn needs text or an image',
+    message: 'a message needs text or an image',
   })
 export type QueueTurnRequest = z.infer<typeof QueueTurnRequestSchema>
 
@@ -1619,7 +1629,16 @@ export const TextGenerationModelSchema = z.discriminatedUnion('provider', [
 ])
 export type TextGenerationModel = z.infer<typeof TextGenerationModelSchema>
 
+// These names also identify the bundled PNGs. IPC accepts only a catalog entry.
+export const DockIconSchema = z.enum([
+  'Sorbet', 'Sundown', 'Afterimage', 'Scatter', 'Fold', 'Long Shadow',
+  'Downpour', 'Ember', 'Cutout', 'Caret', 'Original',
+])
+export type DockIcon = z.infer<typeof DockIconSchema>
+export const DEFAULT_DOCK_ICON: DockIcon = 'Sorbet'
+
 export const KodaSettingsSchema = z.object({
+  dockIcon: DockIconSchema,
   /** The posture new sessions start at. `plan` is per-session only (spawn-time --permission-mode), so
    *  it's never a valid default — main clamps it to 'auto' on both read and write. */
   defaultApprovalMode: ApprovalModeSchema,
@@ -3577,7 +3596,7 @@ export interface KodaApi {
   // Engine adapter.
   startSession: (args: StartSessionRequest) => Promise<StartSessionResponse>
   sendTurn: (args: SendTurnRequest) => Promise<void>
-  /** Queue a human message to send the instant this session's running turn ends (queued-send). Never
+  /** Send a human message while this session's turn is running (queued-send). Never
    *  rejects with "a turn is already running"; if the session is idle it dispatches immediately. Optional
    *  so a stale dev-HMR preload (missing the new API) degrades to hiding the queue affordance. */
   queueTurn?: (args: QueueTurnRequest) => Promise<void>

@@ -800,3 +800,87 @@ describe('Claude driver: compaction', () => {
     expect(events.find((e) => e.type === 'EngineError')).toMatchObject({ fatal: false })
   })
 })
+
+describe('Claude driver: messages into a running turn', () => {
+  function start() {
+    const child = new FakeClaudeProcess()
+    spawnMock.mockReturnValue(child)
+    const events: EngineEvent[] = []
+    const settled: [string, boolean][] = []
+    const session = startClaudeSession((e) => events.push(e), {
+      sessionId: 'sess-1',
+      cwd: '/tmp/koda-steer-test',
+      onSteerSettled: (id, taken) => settled.push([id, taken]),
+    })
+    const say = (line: unknown) => child.stdout.write(`${JSON.stringify(line)}\n`)
+    const turnEnds = () => events.filter((e) => e.type === 'TurnComplete')
+    return { child, events, settled, session, say, turnEnds }
+  }
+
+  it('reports a message taken only when the engine echoes its id', async () => {
+    const { child, events, settled, session, say } = start()
+    expect(spawnMock.mock.calls[0][1]).toContain('--replay-user-messages')
+    session.sendTurn('start')
+    expect(session.steer!('m1', 'change of plan')).toBe(true)
+    expect(child.writes.at(-1)).toMatchObject({ type: 'user', uuid: 'm1', message: { content: [{ text: 'change of plan' }] } })
+
+    say({ type: 'user', isReplay: true, uuid: 'the-first-message', message: { content: [{ type: 'text', text: 'start' }] } })
+    await tick()
+    expect(settled).toEqual([])
+    say({ type: 'user', isReplay: true, uuid: 'm1', message: { content: [{ type: 'text', text: 'change of plan' }] } })
+    await tick()
+    expect(settled).toEqual([['m1', true]])
+    expect(events.filter((e) => e.type === 'ToolResult')).toEqual([])
+  })
+
+  it('keeps one turn when the message lands during the final answer, and counts both runs', async () => {
+    const { session, say, settled, turnEnds } = start()
+    session.sendTurn('start')
+    say({ type: 'result', subtype: 'success', total_cost_usd: 1, modelUsage: {} })
+    await tick()
+    expect(turnEnds()).toHaveLength(1)
+
+    session.sendTurn('again')
+    session.steer!('m1', 'one more thing')
+    say({ type: 'result', subtype: 'success', total_cost_usd: 3, modelUsage: {} })
+    await tick()
+    expect(turnEnds()).toHaveLength(1) // the engine goes straight on to m1
+    say({ type: 'user', isReplay: true, uuid: 'm1', message: { content: [] } })
+    say({ type: 'result', subtype: 'success', total_cost_usd: 6, modelUsage: {} })
+    await tick()
+    expect(settled).toEqual([['m1', true]])
+    expect(turnEnds()).toHaveLength(2)
+    expect(turnEnds()[1]).toMatchObject({ costEstimate: 5 })
+  })
+
+  it('ends the turn when the message is withdrawn after the final answer already finished', async () => {
+    const { child, session, say, settled, turnEnds } = start()
+    session.sendTurn('start')
+    session.steer!('m1', 'never mind')
+    say({ type: 'result', subtype: 'success' })
+    await tick()
+    expect(turnEnds()).toHaveLength(0)
+    session.withdrawSteer!('m1')
+    const { request_id } = child.writes.at(-1)!
+    say({ type: 'control_response', response: { subtype: 'success', request_id, response: { cancelled: true } } })
+    await tick()
+    expect(settled).toEqual([['m1', false]])
+    expect(turnEnds()).toHaveLength(1)
+  })
+
+  it.each([
+    [true, false],
+    [false, true],
+  ])('settles a withdrawal from the engine answer (cancelled: %s)', async (cancelled, taken) => {
+    const { child, session, say, settled } = start()
+    session.sendTurn('start')
+    session.steer!('m1', 'never mind')
+    expect(session.withdrawSteer!('m1')).toBe(true)
+    const request = child.writes.at(-1)!
+    expect(request.request).toEqual({ subtype: 'cancel_async_message', message_uuid: 'm1' })
+    say({ type: 'control_response', response: { subtype: 'success', request_id: request.request_id, response: { cancelled } } })
+    await tick()
+    expect(settled).toEqual([['m1', taken]])
+    expect(session.withdrawSteer!('m1')).toBe(false)
+  })
+})

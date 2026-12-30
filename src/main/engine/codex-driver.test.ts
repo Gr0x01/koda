@@ -177,6 +177,7 @@ describe('Codex process configuration', () => {
     )
     expect(args).not.toContain('features.hooks=true')
     expect(args).toContain('tool_output_token_limit=4000')
+    expect(args).toContain('features.omit_skill_descriptions=false')
     expect(child.requests.some((request) => request.method.startsWith('hooks/'))).toBe(false)
 
     await session.dispose()
@@ -527,6 +528,92 @@ describe('Codex turn lifetime', () => {
     )
 
     await session.dispose()
+  })
+})
+
+describe('Codex messages into a running turn', () => {
+  const thread = { threadId: 'parent-thread', turnId: 'parent-turn' }
+  async function start(setup?: (child: FakeCodexProcess) => void) {
+    const child = new FakeCodexProcess()
+    setup?.(child)
+    spawnMock.mockReturnValue(child)
+    const log: unknown[] = []
+    const session = startCodexSession(
+      (event) => {
+        if (event.type === 'AssistantBlock') log.push(event.markdown)
+        if (event.type === 'TurnComplete') log.push('turn ended')
+      },
+      {
+        sessionId: 'steer',
+        cwd: '/tmp/project',
+        binaryPath: '/fake/codex',
+        decide: async () => ({ kind: 'allow' }),
+        onSteerSettled: (id, taken) => log.push([id, taken]),
+      },
+    )
+    await vi.waitFor(() => expect(child.requests.some((r) => r.method === 'thread/start')).toBe(true))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const steers = () => child.requests.filter((r) => r.method === 'turn/steer').map((r) => r.params)
+    return { child, session, log, steers }
+  }
+
+  it('has nothing to steer between turns', async () => {
+    const { session, steers } = await start()
+    expect(session.steer!('m1', 'hello')).toBe(false)
+    expect(steers()).toEqual([])
+    await session.dispose()
+  })
+
+  it('sends a follow-up typed while Codex is still starting into the first turn', async () => {
+    const child = new FakeCodexProcess()
+    spawnMock.mockReturnValue(child)
+    const session = startCodexSession(() => {}, {
+      sessionId: 'early', cwd: '/tmp/project', binaryPath: '/fake/codex', decide: async () => ({ kind: 'allow' }),
+    })
+    session.sendTurn('first')
+    expect(session.steer!('m1', 'and this')).toBe(true)
+    await vi.waitFor(() => expect(child.requests.filter((r) => r.method.startsWith('turn/')).map((r) => r.method))
+      .toEqual(['turn/start', 'turn/steer']))
+    await session.dispose()
+  })
+
+  it('waits for the turn id, then keeps an abandoned reply above the message that replaced it', async () => {
+    const { child, session, log, steers } = await start()
+    session.sendTurn('go')
+    expect(session.steer!('m1', 'change of plan', [{ mediaType: 'image/png', dataBase64: 'AAA' }])).toBe(true)
+    await vi.waitFor(() => expect(steers()).toEqual([{
+      threadId: 'parent-thread',
+      expectedTurnId: 'parent-turn',
+      clientUserMessageId: 'm1',
+      input: [
+        { type: 'text', text: 'change of plan', text_elements: [] },
+        { type: 'image', url: 'data:image/png;base64,AAA' },
+      ],
+    }]))
+    child.notify('item/agentMessage/delta', { ...thread, itemId: 'reply-1', delta: 'Half an ans' })
+    expect(log).toEqual([])
+    child.notify('item/started', { ...thread, item: { type: 'userMessage', id: 'u1', clientId: 'm1', content: [] } })
+    child.notify('item/completed', { ...thread, item: { type: 'userMessage', id: 'u1', clientId: 'm1', content: [] } })
+    child.notify('item/completed', { ...thread, item: { type: 'agentMessage', id: 'reply-2', text: 'New answer' } })
+    child.notify('turn/completed', { threadId: 'parent-thread', turn: { id: 'parent-turn', status: 'completed' } })
+    await vi.waitFor(() => expect(log).toEqual(['Half an ans', ['m1', true], 'New answer', 'turn ended']))
+    await session.dispose()
+  })
+
+  it('hands the message back when Codex refuses it or the turn ends without it', async () => {
+    const refused = await start((child) => child.failMethods.add('turn/steer'))
+    refused.session.sendTurn('go')
+    refused.session.steer!('m1', 'x')
+    await vi.waitFor(() => expect(refused.log).toEqual([['m1', false]]))
+    await refused.session.dispose()
+
+    const unseen = await start()
+    unseen.session.sendTurn('go')
+    unseen.session.steer!('m2', 'x')
+    await vi.waitFor(() => expect(unseen.steers()).toHaveLength(1))
+    unseen.child.notify('turn/completed', { threadId: 'parent-thread', turn: { id: 'parent-turn', status: 'completed' } })
+    await vi.waitFor(() => expect(unseen.log).toEqual(['turn ended', ['m2', false]]))
+    await unseen.session.dispose()
   })
 })
 

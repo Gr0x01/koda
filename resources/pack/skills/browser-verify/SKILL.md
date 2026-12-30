@@ -6,7 +6,7 @@ user-invocable: false
 
 Rendering is not working. A page can look right and still do nothing: the button is dead, the form never submits, the route 404s. When the user cares whether their web work *works*, drive it in a real browser, watch what actually happens, and fix what you find.
 
-This is the *interaction* check Preview cannot do. Preview shows a still picture of a page, so it cannot click a button, submit a form, or follow a multi-step flow. This skill can, on the project's own pages **or** a deployed/external URL. It is the web case of the `verify` skill: the cheapest check that exercises a change to a page is to open the page and use it.
+This is the *interaction* check Preview cannot do. Preview shows a still picture of a page, so it cannot click a button, submit a form, or follow a multi-step flow. This skill can, on the project's own pages **or** a deployed/external URL. It is how `finish-work` proves a change to a page: open the page and use it.
 
 ## Drive the browser Koda gives you
 

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { IpcChannels } from '@shared/channels'
 
-const settingsState = vi.hoisted(() => ({ retentionDays: 30 }))
+const settingsState = vi.hoisted(() => ({ retentionDays: 30, dockIcon: 'Sorbet' }))
 
 vi.mock('./settings', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./settings')>()
@@ -12,6 +12,7 @@ vi.mock('./settings', async (importOriginal) => {
     ...actual.loadSettings(),
     hasOnboarded: true,
     scratchRetentionDays: settingsState.retentionDays,
+    dockIcon: settingsState.dockIcon,
   })
   return {
     ...actual,
@@ -85,6 +86,21 @@ afterAll(async () => {
 })
 
 describe('scratch retention IPC', () => {
+  it('returns the current Dock choice if another window changed it during a sweep', async () => {
+    const scratch = await import('./scratch')
+    const prune = vi.spyOn(scratch, 'pruneScratch').mockImplementationOnce(async () => {
+      settingsState.dockIcon = 'Fold'
+      return 0
+    })
+    try {
+      const result = await invokeIpc(IpcChannels.settingsSet, sender(OPEN_A), { scratchRetentionDays: 30 })
+      expect(result).toMatchObject({ dockIcon: 'Fold' })
+    } finally {
+      settingsState.dockIcon = 'Sorbet'
+      prune.mockRestore()
+    }
+  })
+
   it('cleans every open project on a setting change and a closed project on its next first page', async () => {
     const openA = seedOld(roots[0])
     const openB = seedOld(roots[1])

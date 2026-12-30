@@ -22,6 +22,7 @@ import type {
 } from '@shared/ipc'
 import { rateLimitBand } from '@shared/rate-limits'
 import { buildSessionCapabilitySnapshot, capabilitySnapshotFingerprint } from '@shared/session-capabilities'
+import { log } from '../logger'
 import { logUnmappedEvent } from './unmapped-log'
 import { recordKodaClaudeSession } from './usage-scan'
 import {
@@ -39,8 +40,12 @@ import { looksLikeProviderDown } from './status-watch'
 import { assembleGuardrailText, resolvePack } from './pack'
 import { disabledToolTokens, readDisabledSet } from '../guardrails-config'
 
+/** A steered message's fate: `taken` = it is in the agent's conversation; otherwise it never got there. */
+export type SteerSettled = (steerId: string, taken: boolean) => void
+
 export interface SessionOpts {
   cwd?: string
+  onSteerSettled?: SteerSettled
   /** Session id, supplied by the owner so the broker can be wired BEFORE spawn. Falls back to a uuid. */
   sessionId?: string
   /** process.resourcesPath in the packaged app; omit in dev. */
@@ -132,7 +137,7 @@ const DISALLOWED_DEEP_RESEARCH = 'Skill(deep-research)'
 /**
  * Engine messages this driver ignores ON PURPOSE, so the unmapped log stays signal. Everything not in
  * this list and not translated below gets logged — that is the "never silently swallowed" contract.
- *  - `control_response` / `control_cancel_request`: acks to control requests Koda itself sent.
+ *  - `control_cancel_request`: an ack to a control request Koda itself sent.
  *  - `stream_event` framing (message_start, content_block_*, message_delta, message_stop): envelope
  *    only; the content arrives as deltas and again as the finalized message.
  *  - a subagent's copy of a delta Koda maps at top level: children render as finalized blocks under
@@ -143,7 +148,6 @@ const DISALLOWED_DEEP_RESEARCH = 'Skill(deep-research)'
  *  - `system/task_updated`: carries only a task_id + patch, with no tool_use_id to join a card on.
  */
 const DELIBERATELY_IGNORED = new Set([
-  'control_response',
   'control_cancel_request',
   'stream_event/message_start',
   'stream_event/content_block_start',
@@ -225,6 +229,15 @@ export interface EngineSession {
   /** Returns whether the turn was accepted for delivery; callers holding must-arrive
    *  content (e.g. a restore notice) re-queue it on false. */
   sendTurn(text: string, images?: TurnImage[]): boolean
+  /** Hand a human message to the turn that is ALREADY running. Returns false when the engine has no turn
+   *  to take it. Acceptance here is not delivery: the engine picks the message up at its next step, and
+   *  the driver reports that once per id through `onSteerSettled`. */
+  steer?(steerId: string, text: string, images?: TurnImage[]): boolean
+  /** Take back a steered message the engine has not picked up. The outcome arrives through
+   *  `onSteerSettled` (`false` = it never reached the agent). Returns false when there is no engine to
+   *  ask. Must be called BEFORE `interrupt()`: Claude keeps an unread message across an interrupt and
+   *  runs it as the next turn. */
+  withdrawSteer?(steerId: string): boolean
   /** Replace the earlier conversation with the engine's own summary, as a turn of its own: it ends in
    *  the same TurnComplete a message does. Returns whether the engine took the request. Absent on a
    *  driver with no on-request compaction. */
@@ -277,6 +290,14 @@ class ClaudeSession implements EngineSession {
   private readonly disabledSkillNames: Set<string>
   private disposed = false
   private closed = false
+  private readonly onSteerSettled?: SteerSettled
+  /** Mid-turn messages written to the engine and not yet picked up. */
+  private readonly steers = new Set<string>()
+  /** The result of a run that ended with steers still waiting. The CLI normally starts the next run itself;
+   *  if every waiting message is withdrawn instead, this was the turn's end after all. */
+  private heldResult: Record<string, any> | null = null
+  /** Withdraw request id → the steer it asked for. */
+  private readonly steerWithdrawals = new Map<string, string>()
   /** Completed turns in THIS conversation, carried forward from the cursor we resumed with. Drives the
    *  cursor's `resumable` answer, so nothing above the driver has to guess whether a conversation exists. */
   private turns = 0
@@ -327,6 +348,7 @@ class ClaudeSession implements EngineSession {
   constructor(onEvent: EventSink, opts: SessionOpts) {
     this.onEvent = onEvent
     this.onClose = opts.onClose
+    this.onSteerSettled = opts.onSteerSettled
     this.id = opts.sessionId ?? randomUUID()
     this.cwd = opts.cwd ?? process.cwd()
     // The CLI writes this conversation under ~/.claude with this same id (`--session-id`/`--resume`
@@ -386,6 +408,7 @@ class ClaudeSession implements EngineSession {
         '--output-format', 'stream-json',
         '--verbose', // required for stream-json output (spike/layer-a)
         '--include-partial-messages', // emit text_delta for live paint
+        '--replay-user-messages', // the only signal that a mid-turn message was picked up (see steer)
         '--forward-subagent-text', // keep each child's prose + tool steps inspectable under its card
         // Guardrail: no auto deep-research fleets — research live in-turn (see consts above) — plus
         // any default skills/subagents this project switched off. Repeated flag = one token each.
@@ -442,15 +465,53 @@ class ClaudeSession implements EngineSession {
       this.emitError('cannot send turn: engine session is not running', false)
       return false
     }
+    this.writeUserMessage(text, images)
+    return true
+  }
+
+  /** A user message written mid-turn waits in the CLI's own queue and joins the running turn after its
+   *  current step. Our uuid comes back on the replayed message at the moment it is picked up. */
+  steer(steerId: string, text: string, images?: TurnImage[]): boolean {
+    if (this.disposed || this.closed || !this.child.stdin.writable) return false
+    this.steers.add(steerId)
+    this.writeUserMessage(text, images, steerId)
+    return true
+  }
+
+  withdrawSteer(steerId: string): boolean {
+    if (!this.steers.has(steerId) || this.disposed || this.closed || !this.child.stdin.writable) return false
+    const requestId = randomUUID()
+    this.steerWithdrawals.set(requestId, steerId)
+    const msg = {
+      type: 'control_request',
+      request_id: requestId,
+      request: { subtype: 'cancel_async_message', message_uuid: steerId },
+      uuid: randomUUID(),
+    }
+    this.child.stdin.write(JSON.stringify(msg) + '\n')
+    return true
+  }
+
+  private settleSteer(steerId: string, taken: boolean): void {
+    if (!this.steers.delete(steerId)) return
+    this.onSteerSettled?.(steerId, taken)
+    const held = this.heldResult
+    if (taken) this.heldResult = null
+    else if (held && this.steers.size === 0) {
+      this.heldResult = null
+      this.completeTurn(held)
+    }
+  }
+
+  private writeUserMessage(text: string, images?: TurnImage[], uuid?: string): void {
     // Image blocks first, then text — the order Anthropic recommends for image+question turns.
     const content: Array<Record<string, unknown>> = []
     for (const img of images ?? []) {
       content.push({ type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.dataBase64 } })
     }
     if (text) content.push({ type: 'text', text })
-    const msg = { type: 'user', message: { role: 'user', content } }
+    const msg = { type: 'user', message: { role: 'user', content }, ...(uuid ? { uuid } : {}) }
     this.child.stdin.write(JSON.stringify(msg) + '\n')
-    return true
   }
 
   /** `/compact` is a local command the headless CLI runs itself; it has no control_request form
@@ -762,7 +823,24 @@ class ClaudeSession implements EngineSession {
         }
         break
 
+      case 'control_response': {
+        const requestId = String(ev.response?.request_id ?? '')
+        const steerId = this.steerWithdrawals.get(requestId)
+        if (steerId === undefined) break // acks for requests that need no answer
+        this.steerWithdrawals.delete(requestId)
+        const cancelled: unknown = ev.response?.response?.cancelled
+        // An error reply leaves the message queued in the CLI, so its replay still settles it.
+        if (typeof cancelled === 'boolean') this.settleSteer(steerId, !cancelled)
+        else log.warn('engine', 'claude could not withdraw a mid-turn message', ev.response?.error)
+        break
+      }
+
       case 'user':
+        // `--replay-user-messages` echoes every message Koda wrote. Only a steer's echo means anything.
+        if (ev.isReplay === true) {
+          this.settleSteer(String(ev.uuid ?? ''), true)
+          break
+        }
         for (const block of asArray(ev?.message?.content)) {
           if (block?.type !== 'tool_result') {
             this.unmapped(`user/block/${String(block?.type ?? 'unknown')}`, block, claudeIds(ev))
@@ -849,23 +927,16 @@ class ClaudeSession implements EngineSession {
       case 'result': {
         // A completed turn is what makes this conversation reattachable, so the cursor moves with it.
         this.turns += 1
-        // Before the cursor, which records what has been counted.
-        const usage = this.turnUsage(ev)
-        this.emitResumeCursor()
-        this.emit({
-          type: 'TurnComplete',
-          sessionId: this.id,
-          // Window fill = the LAST assistant step's prompt size (lastAssistantUsage), NOT the
-          // result event's cumulative-per-turn usage. modelUsage still supplies the window LIMIT.
-          // A turn with no model step (a local command such as a compact that found nothing to do)
-          // reports all-zero usage. That is not a fill either, so the meter keeps what it had.
-          context:
-            this.awaitingPostCompactUsage || (!this.lastAssistantUsage && ev.num_turns === 0)
-              ? undefined
-              : extractContextUsage(this.lastAssistantUsage ?? ev.usage, ev.modelUsage, this.model),
-          ...usage,
-          stopReason: typeof ev.subtype === 'string' ? ev.subtype : undefined,
-        })
+        // A message that arrived during the final answer runs immediately after this result, with no new
+        // turn from Koda. Both runs are one turn to everything above: ending it here would report the
+        // session finished, and close its change boundary, while the agent is still working. Usage is a
+        // running total, so the final result still accounts for this one.
+        if (this.steers.size > 0) {
+          this.heldResult = ev
+          this.emitResumeCursor()
+          break
+        }
+        this.completeTurn(ev)
         break
       }
 
@@ -1021,6 +1092,26 @@ class ClaudeSession implements EngineSession {
       default:
         this.unmapped(claudeMethod(ev), ev, claudeIds(ev))
     }
+  }
+
+  private completeTurn(ev: Record<string, any>): void {
+    // Before the cursor, which records what has been counted.
+    const usage = this.turnUsage(ev)
+    this.emitResumeCursor()
+    this.emit({
+      type: 'TurnComplete',
+      sessionId: this.id,
+      // Window fill = the LAST assistant step's prompt size (lastAssistantUsage), NOT the
+      // result event's cumulative-per-turn usage. modelUsage still supplies the window LIMIT.
+      // A turn with no model step (a local command such as a compact that found nothing to do)
+      // reports all-zero usage. That is not a fill either, so the meter keeps what it had.
+      context:
+        this.awaitingPostCompactUsage || (!this.lastAssistantUsage && ev.num_turns === 0)
+          ? undefined
+          : extractContextUsage(this.lastAssistantUsage ?? ev.usage, ev.modelUsage, this.model),
+      ...usage,
+      stopReason: typeof ev.subtype === 'string' ? ev.subtype : undefined,
+    })
   }
 
   private turnUsage(ev: Record<string, any>): Pick<Extract<EngineEvent, { type: 'TurnComplete' }>, 'costEstimate' | 'models'> {

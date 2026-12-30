@@ -2,8 +2,9 @@
 // Single source of truth for the SVGs so they can be regenerated if the grid ever changes.
 //
 // Run:   node scripts/gen-brand-assets.mjs
-// Then rasterize the app icon for electron-builder (auto-detected at build/icon.png):
-//        rsvg-convert -w 1024 -h 1024 assets/koda-icon.svg -o build/icon.png
+// This generates the original blue K. The Mac bundle uses the Sorbet PNG from the Dock picker.
+//        rsvg-convert -w 1024 -h 1024 assets/koda-icon.svg -o src/renderer/public/dock-icons/Original.png
+//        cp src/renderer/public/dock-icons/Sorbet.png build/icon.png
 import { writeFileSync } from 'node:fs'
 
 const INK = '#2549A8'

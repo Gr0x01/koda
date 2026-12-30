@@ -123,3 +123,36 @@ test('text generation picker shares the provider hierarchy and persists model an
     await app.close()
   }
 })
+
+test('Appearance loads all Dock icons and remembers the choice', async ({ browserName: _browserName }, testInfo) => {
+  const userDataDir = makeUserDataDir('ki-')
+  const app = await launchKoda({ projectPath: makeProject(), userDataDir })
+  try {
+    const win = await app.firstWindow()
+    await win.getByRole('button', { name: 'New chat' }).waitFor({ timeout: 20_000 })
+    // Exercise the Mac-only renderer on the portable worker. Native Dock rendering needs a Mac.
+    if (process.platform !== 'darwin') {
+      await win.evaluate(() => { Object.defineProperty(navigator, 'platform', { value: 'MacIntel' }) })
+    }
+    await win.getByRole('button', { name: 'Settings' }).click()
+    const appearance = win.getByRole('button', { name: 'Appearance', exact: true })
+    await appearance.click()
+    const picker = win.getByRole('radiogroup', { name: 'Dock icon' })
+    await expect(picker.getByRole('radio')).toHaveCount(11)
+    await expect(picker.getByRole('radio', { name: 'Sorbet' })).toBeChecked()
+    await expect.poll(() => picker.locator('img').evaluateAll(images =>
+      images.filter(img => (img as HTMLImageElement).naturalWidth === 1024).length,
+    )).toBe(11)
+    await picker.scrollIntoViewIfNeeded()
+    await testInfo.attach('dock-icons', { body: await win.screenshot(), contentType: 'image/png' })
+    await picker.getByText('Fold', { exact: true }).click()
+    await expect.poll(() => JSON.parse(readFileSync(join(userDataDir, 'koda-settings.json'), 'utf8')).dockIcon).toBe('Fold')
+    await win.getByRole('button', { name: 'General', exact: true }).click()
+    await appearance.click()
+    await expect(picker.getByRole('radio', { name: 'Fold' })).toBeChecked()
+    await win.evaluate(() => window.koda.updateSettings({ dockIcon: 'Original' }))
+    await expect(picker.getByRole('radio', { name: 'Original' })).toBeChecked()
+  } finally {
+    await app.close()
+  }
+})

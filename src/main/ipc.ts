@@ -5,6 +5,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { checkForUpdatesNow, getUpdateStatus, getWhatsNew, quitAndInstallUpdate } from './updater'
+import { applyDockIcon } from './dock-icon'
 import { submitFeedback } from './feedback'
 import { z } from 'zod'
 import { IpcChannels } from '@shared/channels'
@@ -136,6 +137,7 @@ import {
   DataIntegritySchema,
   RecentProjectsSchema,
   AddRecentModelSchema,
+  type KodaSettings,
   KodaSettingsSchema,
   KodaSettingsPatchSchema,
   GuardrailsLayerSchema,
@@ -850,10 +852,15 @@ export function registerIpcHandlers(): void {
     const patch = KodaSettingsPatchSchema.parse(rawArgs)
     // Every production prune shares the retention lane. Put persistence inside it so an older,
     // shorter policy cannot keep deleting after a longer/Forever preference has been saved.
-    const next =
-      patch.scratchRetentionDays !== undefined
-        ? await applyScratchRetentionSetting(() => updateSettings(patch))
-        : updateSettings(patch)
+    let next: KodaSettings
+    if (patch.scratchRetentionDays !== undefined) {
+      await applyScratchRetentionSetting(() => updateSettings(patch))
+      // Another window may have changed the icon while the sweep was running.
+      next = loadSettings()
+    } else {
+      next = updateSettings(patch)
+    }
+    if (patch.dockIcon !== undefined) applyDockIcon(next.dockIcon)
     if (patch.defaultApprovalMode !== undefined)
       getEngineSessions().setDefaultApprovalMode(next.defaultApprovalMode)
     if (patch.previewAutoStart !== undefined)
@@ -871,9 +878,9 @@ export function registerIpcHandlers(): void {
   })
   ipcMain.handle(IpcChannels.settingsReset, async () => {
     // DEV reset also changes retention back to its default, so it must share the policy lane too.
-    const settings = KodaSettingsSchema.parse(
-      await applyScratchRetentionSetting(() => resetSettings()),
-    )
+    await applyScratchRetentionSetting(resetSettings)
+    const settings = KodaSettingsSchema.parse(loadSettings())
+    applyDockIcon(settings.dockIcon)
     for (const win of BrowserWindow.getAllWindows()) win.webContents.send(IpcChannels.uiSettingsChanged, settings)
     return settings
   })

@@ -23,13 +23,6 @@ export interface EngineCapabilities {
    */
   modelSwitchInSession: boolean
   /**
-   * What a turn sent while a turn is already running does. Claude's stream-json stdin accepts the text
-   * mid-turn and the running turn absorbs it (steering). Codex's `turn/start` is a new-turn RPC, so a
-   * send waits for the current turn to finish (queued). Phase A4 is where Codex's turn-scoped steering
-   * is delivered; this field is what tells a caller which of the two it is holding.
-   */
-  sendDuringTurn: 'steers' | 'queues'
-  /**
    * How a Plan posture reaches the engine.
    *   `native`  — the engine has its own plan mode, set at spawn (`--permission-mode plan`). Crossing
    *               the plan boundary respawns the process, and the ENGINE is what refuses to mutate.
@@ -93,7 +86,6 @@ export interface EngineCapabilities {
 /** Claude Code, driven as one long-lived `claude -p` stream-json process (`adapter.ts`). */
 export const CLAUDE_CAPABILITIES: EngineCapabilities = {
   modelSwitchInSession: false,
-  sendDuringTurn: 'steers',
   planMode: 'native',
   approvals: 'broker',
   transcriptOnDisk: true,
@@ -109,7 +101,6 @@ export const CLAUDE_CAPABILITIES: EngineCapabilities = {
 /** OpenAI Codex, driven as one `codex app-server --stdio` JSON-RPC process (`codex-driver.ts`). */
 export const CODEX_CAPABILITIES: EngineCapabilities = {
   modelSwitchInSession: false,
-  sendDuringTurn: 'queues',
   planMode: 'turnText',
   approvals: 'native',
   transcriptOnDisk: false,

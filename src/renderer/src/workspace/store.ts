@@ -179,8 +179,8 @@ export interface SessionState {
    *  the composer OUT of aside-mode even while the agent is busy, so bringing a side answer back reaches
    *  the agent instead of looping into another aside. Cleared when the box empties or the message sends. */
   replyStaged?: boolean
-  /** Queued-send: a message the user queued while this session's turn was running, waiting for main to
-   *  deliver it as a normal turn the instant the turn ends. Fed ONLY by main's QueuedTurn events (never
+  /** Queued-send: a message the user sent while this session's turn was running that the agent has not
+   *  picked up yet. Fed ONLY by main's QueuedTurn events (never
    *  assumed locally), so the chip always reflects the real single slot. `attachmentCount` drives the
    *  chip; the exact bytes come back on the returned clear. Ephemeral — not persisted. */
   queuedTurn?: { text: string; attachmentCount: number }
@@ -962,8 +962,7 @@ interface WorkspaceStore {
    *  index write is acknowledged before the transcript file is deleted. */
   deleteArchived: (id: string) => Promise<void>
   send: () => Promise<void>
-  /** Queued-send: hold the current draft + attachments to send the instant the active session's running
-   *  turn ends. Clears the composer optimistically; the chip is driven by main's QueuedTurn events, and a
+  /** Queued-send: send the current draft + attachments into the active session's running turn. Clears the composer optimistically; the chip is driven by main's QueuedTurn events, and a
    *  refused queue restores the draft. No-op when the preload lacks the API (stale dev-HMR reload). */
   queueSend: () => Promise<void>
   /** Cancel the active session's queued message — main returns its exact text to the composer. */
@@ -2035,10 +2034,10 @@ export const useWorkspace = create<WorkspaceStore>((set, get) => {
                 draft: text ? (s.draft ? `${text}\n${s.draft}` : text) : s.draft,
                 attachments: restored.length ? [...restored, ...s.attachments] : s.attachments,
                 // Only a failed dispatch raises the calm retryable banner; a Stop/cancel return is silent.
-                ...(e.failed ? { error: { message: e.message ?? 'That queued message could not be sent.', fatal: false } } : {}),
+                ...(e.failed ? { error: { message: e.message ?? 'That message could not be sent.', fatal: false } } : {}),
               }))
             } else if (e.failed) {
-              patchSession(sid, (s) => ({ ...s, error: { message: e.message ?? 'That queued message could not be sent.', fatal: false } }))
+              patchSession(sid, (s) => ({ ...s, error: { message: e.message ?? 'That message could not be sent.', fatal: false } }))
             }
             if (e.failed) raiseAttention(sid, 'error')
           }

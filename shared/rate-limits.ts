@@ -23,6 +23,9 @@ const SOURCE_RANK: Record<NonNullable<RateLimitInfo['source']>, number> = {
   snapshot: 3,
 }
 
+/** Two reads this close together can finish out of order; further apart, a lower number is news. */
+const READ_RACE_MS = 60_000
+
 export function reconcileRateLimitWindows(
   current: Record<string, RateLimitInfo>,
   incoming: RateLimitInfo,
@@ -40,17 +43,19 @@ export function reconcileRateLimitWindows(
     const previousRank = SOURCE_RANK[previous.source ?? 'disk']
     const older = info.observedAt! < (previous.observedAt ?? 0)
     // Codex can race a sparse push against an active snapshot read and briefly report a lower percent
-    // with a newer local timestamp. Inside one reset window usage is cumulative, so never let that
-    // transport ordering artifact make the user's gauge run backwards.
-    const regressedSameWindow =
+    // with a newer local timestamp, so a drop right after a higher reading is ignored. It must not be
+    // ignored for longer: providers zero usage mid-window without moving the reset date (Anthropic,
+    // 2026-12-24, 32% to 0%), and refusing that pins the gauge at the old number until the reset.
+    const racedLower =
       info.resetsAt === previous.resetsAt &&
       info.usedPercent != null &&
       previous.usedPercent != null &&
-      info.usedPercent < previous.usedPercent
+      info.usedPercent < previous.usedPercent &&
+      info.observedAt! - (previous.observedAt ?? 0) < READ_RACE_MS
     // Within one measured reset window, a sparse event cannot displace a fuller source merely because
     // it arrived later. A genuinely new reset is a new fact and is allowed through.
     const weakerSameWindow = info.resetsAt === previous.resetsAt && incomingRank < previousRank
-    if (older || weakerSameWindow || regressedSameWindow) return { windows: current, accepted: false }
+    if (older || weakerSameWindow || racedLower) return { windows: current, accepted: false }
   }
 
   const base = authoritativeTypes

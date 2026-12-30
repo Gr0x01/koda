@@ -324,6 +324,8 @@ interface AcceptedTurn {
   generation: number
   /** Stop belongs to the logical turn, not to whichever process incarnation currently carries it. */
   cancelled: boolean
+  /** An on-request compaction. It rewrites the conversation, so no message may join it. */
+  compact?: boolean
   /** The exact warm process that accepted it; a respawn must never inherit an old Stop. */
   session: EngineSession
 }
@@ -382,12 +384,24 @@ interface QueuedSegment {
   displayText: string
   attachments?: TurnAttachment[]
   origin: QueuedHead
+  /** Set while the engine holds this segment for the running turn. The slot keeps the words until the
+   *  engine says the agent has them, so a crash, a respawn or a Stop can still give them back. */
+  steerId?: string
+  /** Its attached documents are being written to disk before it can go. Later segments wait behind it. */
+  preparing?: boolean
+  /** The running turn would not take it (Codex refuses some turn kinds). Wait for the turn to end. */
+  refused?: boolean
+  /** The user asked for it back while the engine held it. */
+  withdrawing?: boolean
 }
+
+type DeliveredUserTurn = NonNullable<Extract<EngineEvent, { type: 'QueuedTurnCleared' }>['userTurn']>
 
 /** Queued-send: the single human message a session may hold while its turn runs — an ordered list of
  *  per-head segments (append order). The chip and delivery use the MERGED whole; a returned clear carries
- *  the segments so each head restores only its own. Delivered as a normal turn the instant the turn
- *  genuinely ends, or returned to the composer(s) on Stop/cancel/failed dispatch. */
+ *  the segments so each head restores only its own. Each segment is handed to the running turn as soon as
+ *  that turn can take it; whatever it could not take goes out as a normal turn when it ends. Returned to
+ *  the composer(s) on Stop/cancel/failed dispatch. */
 interface QueuedTurnPayload {
   segments: QueuedSegment[]
 }
@@ -647,8 +661,8 @@ export class EngineSessionManager {
    *  survive a respawn's `dispose()` for the same reason `resumeAfterReconnect`/`pendingWorkflowResults`
    *  do (dispose() is also the respawn teardown path); cleared on a true end by `forgetSession`. */
   private readonly turnEndWaiters = new Map<string, () => void>()
-  /** Queued-send: at most one human message per session, typed while its turn runs and delivered as a
-   *  normal turn the instant that turn genuinely ends. Deliberately NOT cleared by `dispose()` — like
+  /** Queued-send: at most one human message per session, typed while its turn runs and not yet in the
+   *  agent's conversation. Deliberately NOT cleared by `dispose()` — like
    *  `pendingWorkflowResults` it must survive a settings/broker respawn (app restart may lose it, which
    *  is fine). Cleared on delivery, on Stop/cancel (returned to the composer), and at a true session end
    *  (`forgetSession`). */
@@ -951,6 +965,7 @@ export class EngineSessionManager {
             // The gate judges a running turn by the mode that turn was steered with. Released at
             // TurnComplete in forward(), and on a process exit by the gate itself.
             onTurnSteered: (mode) => this.gate.pinTurnMode(sessionId, mode),
+            onSteerSettled: (steerId, taken) => this.settleSteer(sessionId, steerId, taken),
             skillConfig: codexSkillConfig(cwd, app.getVersion(), { playwrightWired: pwWired }),
             playbooksExpected: codexPlaybooksExpected,
             model: opts.model,
@@ -980,6 +995,7 @@ export class EngineSessionManager {
           throw error
         }
         this.sessions.set(session.id, session)
+        this.releaseSteersFromOldProcess(session.id)
         this.spawnedWith.set(session.id, { model: opts.model, effort: opts.effort, engineId })
         this.sessionRoots.remember(session.id, cwd, project)
         this.lastActivityAt.set(session.id, Date.now())
@@ -1006,6 +1022,7 @@ export class EngineSessionManager {
       const sessionOpts: SessionOpts = {
         sessionId,
         cwd,
+        onSteerSettled: (steerId, taken) => this.settleSteer(sessionId, steerId, taken),
         // The driver's own blob, verbatim — it decides whether there is a conversation to reattach.
         resumeCursor,
         resourcesPath: this.resourcesPath,
@@ -1054,6 +1071,7 @@ export class EngineSessionManager {
         throw error
       }
       this.sessions.set(session.id, session)
+      this.releaseSteersFromOldProcess(session.id)
       this.spawnedWith.set(session.id, {
         model: opts.model, effort: opts.effort, engineId,
         apiKeyFingerprint: apiKeyFingerprint(apiKey),
@@ -1545,6 +1563,7 @@ export class EngineSessionManager {
         this.acceptedTurns.set(sessionId, {
           generation: admission.generation,
           cancelled: false,
+          ...(internal.compact ? { compact: true } : {}),
           session,
         })
         // A replacement turn owns the session now, so any stopped-turn marker has no job left. Admission
@@ -1560,6 +1579,7 @@ export class EngineSessionManager {
         this.acceptedTurns.set(sessionId, {
           generation: accepted?.generation ?? ++this.nextTurnAdmissionGeneration,
           cancelled: accepted?.cancelled ?? false,
+          ...(accepted?.compact ? { compact: true } : {}),
           session,
         })
       }
@@ -1599,6 +1619,9 @@ export class EngineSessionManager {
       // and broker recovery can respawn mid-turn. The notice therefore STAYS pending — armed only
       // records what this turn carried so forward() can discharge it at the genuine TurnComplete.
       if (notice) this.armedRestoreNotices.set(sessionId, notice)
+      // A message typed while this turn was being prepared, or held by a process that has since been
+      // replaced, can join it now. Deferred past the admission release in `finally`.
+      queueMicrotask(() => this.tryDeliverQueued(sessionId))
       // The revision rides the receipt so the sending head learns, in the same round trip, which launcher
       // rows already account for this turn. Read AFTER the working claim above, never before it.
       return { status: 'accepted', workingRevision: this.workingRevision(sessionId), statusEpoch: this.statusEpoch(sessionId) }
@@ -1612,6 +1635,9 @@ export class EngineSessionManager {
         this.pendingTurns.delete(sessionId)
         this.maybeFinishCompletionTurn(sessionId)
       }
+      // No turn end is coming for this failure, so a message typed while it was being prepared would wait
+      // forever. Each attempt empties the slot, so this cannot repeat.
+      if (claimsAdmission) queueMicrotask(() => this.tryDeliverQueued(sessionId))
       throw error
     } finally {
       releaseAdmission()
@@ -1629,15 +1655,16 @@ export class EngineSessionManager {
   }
 
   // ── Queued-send ─────────────────────────────────────────────────────────────
-  // The user types while the agent works; the message rides one per-session slot and is delivered as a
-  // normal human turn the instant the running turn genuinely ends. This is deliberately above the driver
-  // — both engines share it — and reuses `sendTurn`, so a queued turn is indistinguishable from one the
-  // user sent at that moment.
+  // The user types while the agent works. The message rides one per-session slot and is handed straight to
+  // the running turn (`EngineSession.steer`), which picks it up at its next step. The slot empties only
+  // when the engine confirms that. A message the turn cannot take, or that is waiting behind an unanswered
+  // prompt, stays here and goes out through `sendTurn` when the turn ends. This is deliberately above the
+  // driver, so both engines share it.
 
   /** Queue-or-send a human message. NEVER throws "a turn is already running": if the session admits a
    *  turn right now (closing the race where the turn ended between the renderer's busy check and this
-   *  call landing), it dispatches immediately as a normal turn; otherwise it holds the message in the
-   *  single slot and emits the queued event. A second queue while one is held appends — texts joined by
+   *  call landing), it dispatches immediately as a normal turn; otherwise it puts the message in the
+   *  single slot, emits the queued event, and offers it to the running turn. A second queue while one is held appends — texts joined by
    *  a blank line, attachments concatenated. `text` is engine text, `displayText` the visible words. */
   queueTurn(
     sessionId: string,
@@ -1673,11 +1700,12 @@ export class EngineSessionManager {
     }
     this.queuedTurns.set(sessionId, payload)
     this.emitQueuedUpdated(sessionId, payload)
+    this.offerQueued(sessionId)
   }
 
   /** Cancel a session's queued message, returning its text to the sender's composer. */
   cancelQueuedTurn(sessionId: string): void {
-    this.returnQueuedTurn(sessionId, false)
+    this.withdrawQueued(sessionId)
   }
 
   private rememberAcceptedQueueAttempt(sessionId: string, attemptId: string, fingerprint: string): void {
@@ -1740,14 +1768,133 @@ export class EngineSessionManager {
     )
   }
 
+  private canSteer(sessionId: string, session: EngineSession | undefined): boolean {
+    const accepted = this.acceptedTurns.get(sessionId)
+    return (
+      !!session?.steer &&
+      this.sessions.get(sessionId) === session &&
+      this.working.has(sessionId) &&
+      !this.turnAdmissions.has(sessionId) && // still preparing: this message would reach the engine first
+      !this.processReplacements.has(sessionId) &&
+      !this.recoveringBroker.has(sessionId) &&
+      !accepted?.cancelled &&
+      !accepted?.compact &&
+      this.gate.pendingRequests(sessionId).length === 0
+    )
+  }
+
+  /** Hand every waiting segment to the running turn, in the order typed. Safe to call whenever that may
+   *  have become possible. */
+  private offerQueued(sessionId: string): void {
+    const session = this.sessions.get(sessionId)
+    if (!this.canSteer(sessionId, session)) return
+    for (const segment of [...(this.queuedTurns.get(sessionId)?.segments ?? [])]) {
+      if (segment.preparing || segment.refused) return
+      if (segment.steerId) continue
+      void this.steerSegment(sessionId, session!, segment)
+      if (segment.preparing || !segment.steerId) return
+    }
+  }
+
+  private async steerSegment(sessionId: string, session: EngineSession, segment: QueuedSegment): Promise<void> {
+    const steerId = randomUUID()
+    segment.steerId = steerId
+    const docs = segment.attachments?.filter((a) => !a.mediaType.startsWith('image/')) ?? []
+    const inline = segment.attachments?.filter((a) => a.mediaType.startsWith('image/')) ?? []
+    const cwd = this.sessionRoots.get(sessionId)?.workspaceRoot
+    let text = segment.text
+    if (docs.length && cwd) {
+      segment.preparing = true
+      const saved = await Promise.all(
+        docs.map((d) => saveScratchWithRetention(cwd, d.mediaType, d.dataBase64, d.name).catch(() => null)),
+      )
+      if (segment.steerId === steerId) delete segment.preparing
+      const paths = saved.filter((p): p is string => p !== null)
+      if (paths.length) text = `${text}\n\n${attachedFilesNote(paths)}`
+      // The slot can empty, or a new process can release this segment, while the files are written.
+      if (segment.steerId !== steerId || !this.queuedTurns.get(sessionId)?.segments.includes(segment))
+        return this.offerQueued(sessionId)
+    }
+    if (
+      segment.withdrawing ||
+      !this.canSteer(sessionId, session) ||
+      !session.steer!(steerId, text, inline.length ? inline : undefined)
+    )
+      this.releaseSegment(sessionId, segment)
+    else if (docs.length) this.offerQueued(sessionId) // whatever was typed while the files were written
+  }
+
+  /** The engine's answer about a segment it was holding. An id the slot no longer carries belongs to a
+   *  message that already went back to the user or to a replaced process, so it is ignored. */
+  private settleSteer(sessionId: string, steerId: string, taken: boolean): void {
+    const segment = this.queuedTurns.get(sessionId)?.segments.find((s) => s.steerId === steerId)
+    if (!segment) return
+    if (!taken) {
+      segment.refused = true
+      this.releaseSegment(sessionId, segment)
+      return
+    }
+    this.takeSegments(sessionId, [segment])
+    // The agent is answering this now, so an earlier error in the same turn is no longer the latest word.
+    this.terminalAttention.delete(sessionId)
+    this.emitQueuedDelivered(sessionId, { segments: [segment] })
+    this.reEmitQueuedIfPresent(sessionId)
+  }
+
+  /** The engine no longer holds this segment and the agent never saw it. */
+  private releaseSegment(sessionId: string, segment: QueuedSegment): void {
+    delete segment.steerId
+    delete segment.preparing
+    if (segment.withdrawing) {
+      this.takeSegments(sessionId, [segment])
+      this.emitQueuedCleared(sessionId, 'returned', { segments: [segment] })
+      this.reEmitQueuedIfPresent(sessionId)
+    } else if (this.admitsImmediateTurn(sessionId)) queueMicrotask(() => this.tryDeliverQueued(sessionId))
+  }
+
+  private takeSegments(sessionId: string, taken: readonly QueuedSegment[]): void {
+    const left = this.queuedTurns.get(sessionId)?.segments.filter((s) => !taken.includes(s)) ?? []
+    if (left.length) this.queuedTurns.set(sessionId, { segments: left })
+    else this.queuedTurns.delete(sessionId)
+  }
+
+  /** Give the user their waiting message back (Stop or Cancel). Words the engine is holding come back when
+   *  it confirms the agent never saw them; if the agent already has them, they stay sent. */
+  private withdrawQueued(sessionId: string): void {
+    const session = this.sessions.get(sessionId)
+    const back: QueuedSegment[] = []
+    // Newest first: each composer puts returned words ahead of its draft, so separate answers from the
+    // engine land in the order they were typed.
+    for (const segment of [...(this.queuedTurns.get(sessionId)?.segments ?? [])].reverse()) {
+      segment.withdrawing = true
+      if (segment.steerId && session?.withdrawSteer?.(segment.steerId)) continue
+      delete segment.steerId
+      if (this.queuedTurns.get(sessionId)?.segments.includes(segment)) back.unshift(segment)
+    }
+    if (!back.length) return
+    this.takeSegments(sessionId, back)
+    this.emitQueuedCleared(sessionId, 'returned', { segments: back })
+    this.reEmitQueuedIfPresent(sessionId)
+  }
+
+  /** A new process is installed. Whatever the old one was holding died with it, so those words are only in
+   *  the slot again. */
+  private releaseSteersFromOldProcess(sessionId: string): void {
+    for (const segment of [...(this.queuedTurns.get(sessionId)?.segments ?? [])]) {
+      delete segment.refused
+      if (segment.steerId) this.releaseSegment(sessionId, segment)
+    }
+  }
+
   /** Deliver a queued message the moment the session admits a turn again. Idempotent and safe to call
    *  from every point that can make a held slot deliverable (a genuine turn end, an answered approval, a
-   *  finished process replacement); if the session is not yet admissible it HOLDS the slot untouched.
+   *  finished process replacement); while a turn is running it offers the message to that turn instead.
    *  Only a GENUINE, successful TurnComplete may call this — a fatal/turnRejected end returns instead. */
   private tryDeliverQueued(sessionId: string): void {
     const payload = this.queuedTurns.get(sessionId)
     if (!payload) return
-    if (!this.admitsImmediateTurn(sessionId)) return // hold: still working / waiting / replacing
+    if (payload.segments.some((segment) => segment.steerId)) return // the engine has it; its answer decides
+    if (!this.admitsImmediateTurn(sessionId)) return this.offerQueued(sessionId)
     this.queuedTurns.delete(sessionId)
     this.deliverQueued(sessionId, payload)
   }
@@ -1769,8 +1916,7 @@ export class EngineSessionManager {
     // and a durable RemoteUserTurn + exact retry bytes for the phone when a phone is attached.
     void this.sendTurn(sessionId, engineText, attachments.length ? attachments : undefined, 'local', { queued: true }).then(
       () => {
-        this.echoQueuedUserTurn(sessionId, payload)
-        this.emitQueuedCleared(sessionId, 'delivered')
+        this.emitQueuedDelivered(sessionId, payload)
         this.reEmitQueuedIfPresent(sessionId)
       },
       (err) => {
@@ -1800,7 +1946,7 @@ export class EngineSessionManager {
     const payload = this.queuedTurns.get(sessionId)
     if (!payload) return
     this.queuedTurns.delete(sessionId)
-    this.emitQueuedCleared(sessionId, 'returned', payload, failed ? 'That queued message could not be sent.' : undefined)
+    this.emitQueuedCleared(sessionId, 'returned', payload, failed ? 'That message could not be sent.' : undefined)
   }
 
   /** Publish a delivered queued turn's human bubble the way a phone turn's bubble is published — the
@@ -1810,7 +1956,7 @@ export class EngineSessionManager {
    *  ONE RemoteUserTurn into the durable replay log so a phone catch-up shows the prompt; the append:true
    *  window echo carries that replaySeq so the desktop stamps the same row. Shows the raw `displayText`,
    *  never the engine text. */
-  private echoQueuedUserTurn(sessionId: string, payload: QueuedTurnPayload): void {
+  private echoQueuedUserTurn(sessionId: string, payload: QueuedTurnPayload): DeliveredUserTurn {
     const displayText = queuedMergedDisplay(payload.segments)
     const attachments = queuedMergedAttachments(payload.segments)
     const inline = attachments.filter((a) => a.mediaType.startsWith('image/'))
@@ -1849,6 +1995,18 @@ export class EngineSessionManager {
         ...(replaySeq !== undefined ? { replaySeq } : {}),
         append: true,
       })
+    return {
+      text: displayText,
+      hadAttachments,
+      ...(provenance.length ? { attachments: provenance } : {}),
+      ...(replaySeq !== undefined ? { replaySeq } : {}),
+    }
+  }
+
+  /** The agent has these words: draw the bubble and take the chip down. */
+  private emitQueuedDelivered(sessionId: string, payload: QueuedTurnPayload): void {
+    const userTurn = this.echoQueuedUserTurn(sessionId, payload)
+    this.forward({ ...this.queuedClearedEvent(sessionId, 'delivered'), userTurn } as EngineEvent)
   }
 
   private emitQueuedUpdated(sessionId: string, payload: QueuedTurnPayload): void {
@@ -2429,7 +2587,7 @@ export class EngineSessionManager {
     const sessionId = this.gate.resolve(requestId, decision)
     // Queued-send: answering the LAST pending prompt can be the point a held message becomes deliverable
     // (a stranded approval that outlived its turn). Defer so any synchronous gate/turn bookkeeping settles
-    // first; tryDeliverQueued holds while the turn is still running.
+    // first. While the turn is still running, this hands the message to it.
     if (sessionId) queueMicrotask(() => this.tryDeliverQueued(sessionId))
   }
   /** Set ONE session's posture (per-session, ui-workspace.md §7a). The renderer owns persistence
@@ -3494,8 +3652,8 @@ export class EngineSessionManager {
    *  resume target) and any whose engine-side conversation is gone — Koda's store outlives the engine's
    *  (cleanup, sessions that died before their first turn), and offering one produces `--resume` → "No
    *  conversation found" → a fatal engine error on the phone. */
-  remoteHistory(projectPaths?: string[]): { id: string; label: string; projectPath: string; projectName: string; updatedAt: number }[] {
-    const out: { id: string; label: string; projectPath: string; projectName: string; updatedAt: number }[] = []
+  remoteHistory(projectPaths?: string[]): { id: string; label: string; projectPath: string; projectName: string; updatedAt: number; engineId: EngineId }[] {
+    const out: ReturnType<EngineSessionManager['remoteHistory']> = []
     for (const p of projectPaths ?? knownProjectPaths()) {
       const stored = this.projectStoreReadOnly(p)
       if (!stored) continue
@@ -3504,7 +3662,7 @@ export class EngineSessionManager {
         if (!engineConversationExists(s.engineId, s.cwd || p, s.id)) continue
         // Real last-activity: the conversation file's mtime (0 for an engine that keeps none, which
         // holds stored order). Kept in the payload — the phone day-groups its Sessions list by it.
-        out.push({ id: s.id, label: s.label, projectPath: p, projectName: basename(p) || p, updatedAt: engineConversationMtime(s.engineId, s.cwd || p, s.id) })
+        out.push({ id: s.id, label: s.label, projectPath: p, projectName: basename(p) || p, updatedAt: engineConversationMtime(s.engineId, s.cwd || p, s.id), engineId: s.engineId ?? 'claude' })
       }
     }
     return out.sort((a, b) => b.updatedAt - a.updatedAt)
@@ -4792,8 +4950,9 @@ export class EngineSessionManager {
    */
   async interrupt(sessionId: string): Promise<void> {
     // Queued-send: Stop means the user is taking control. A stale queued instruction must never fire into
-    // the post-interrupt state, so return it to the composer before anything else.
-    this.returnQueuedTurn(sessionId, false)
+    // the post-interrupt state, so ask for it back before anything else. The order matters: Claude runs a
+    // message it is still holding as soon as the interrupted turn ends.
+    this.withdrawQueued(sessionId)
     // Cancel the exact prepared turn synchronously, before the child-stop await. The send owns cleanup
     // when its current preflight await resumes. Capturing the engine handle here also prevents a slow
     // child sweep from interrupting a later replacement process that reused the same session id.

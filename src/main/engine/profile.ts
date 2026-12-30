@@ -73,8 +73,14 @@ export const CLAUDE_PROFILE: EngineProfile = {
   // Claude delegation stays flat. Per-Agent foreground enforcement rides the
   // bundled pack's PreToolUse hook; the global DISABLE_BACKGROUND_TASKS flag cannot be used because it
   // also disables Koda's explicit `background: true` scout/worker profiles.
+  //
+  // Claude's own auto memory is off because `.koda/memory/` is the project's one memory: both engines
+  // read it, safety Git covers it, and it travels with the project. The engine's copy lives under
+  // ~/.claude keyed by folder path, Codex never sees it, and it loaded a second, drifting index into
+  // every session. CLAUDE.md still loads.
   extraEnv: () => ({
     CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: '1',
+    CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
   }),
 }
 

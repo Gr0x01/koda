@@ -1,6 +1,6 @@
 {
   "name": "koda",
-  "version": "0.1.25",
+  "version": "0.1.26",
   "description": "A guardrailed Claude Code distribution as a Mac desktop app for non-engineers.",
   "private": true,
   "author": "RB",
@@ -15,6 +15,7 @@
     "test:watch": "vitest",
     "test:engine-contract": "vitest run --config vitest.engine.config.ts test/engine-contract/smoke.test.ts -t \"Check [1-7](?:[a-z])? —\"",
     "test:engine-behavior-rehearsal": "vitest run --config vitest.engine.config.ts test/engine-contract/smoke.test.ts -t \"Check 8 —\"",
+    "test:pack-behavior": "vitest run --config vitest.engine.config.ts test/pack-behavior/behavior.test.ts",
     "test:engine-contract-codex": "vitest run --config vitest.engine.config.ts test/engine-contract/codex-smoke.test.ts",
     "fetch-engine": "node scripts/fetch-engine.mjs",
     "fetch-candidate-engine": "node scripts/fetch-candidate-engine.mjs",

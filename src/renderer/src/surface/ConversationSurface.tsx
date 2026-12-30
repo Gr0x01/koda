@@ -41,6 +41,7 @@ export function ConversationSurface() {
   const pending = useWorkspace((s) => s.pending)
   // AskUserQuestion rides the pending queue too (it's gate-awaited now), but its UI is the in-transcript
   // QuestionCard — keep it out of the generic ApprovalPrompt stack above the composer.
+  const awaitingAnswer = pending.some((r) => r.sessionId === activeId)
   const pendingForActive = pending.filter((r) => r.sessionId === activeId && r.toolName !== 'AskUserQuestion')
   const setDraft = useWorkspace((s) => s.setDraft)
   const send = useWorkspace((s) => s.send)
@@ -273,8 +274,8 @@ export function ConversationSurface() {
     return () => cancelAnimationFrame(raf)
   }, [activeId, settle])
 
-  // Queued-send: while the agent is BUSY, typing queues by default — the message is delivered as a normal
-  // turn the instant this turn ends (main owns the slot). Enter and the accent primary button queue; the
+  // Sending while the agent is BUSY: main hands the message to the running turn, which picks it up at its
+  // next step (main owns it until then). Enter and the accent primary button send, exactly as when idle; the
   // side question ("btw" / aside, answered from context without entering the conversation) becomes an
   // explicit muted secondary button. A stale dev-HMR preload without the queue API falls back to the old
   // aside-first behavior so typing-while-busy still does something.
@@ -300,8 +301,7 @@ export function ConversationSurface() {
       ? busyActivity(session)
       : null
 
-  // Submit the composer's primary action: queue while busy (delivered when the turn ends), otherwise a
-  // normal turn. Without the queue API, busy+draft falls back to an aside so typing still does something.
+  // Submit the composer's primary action: into the running turn while busy, otherwise a normal turn. Without the queue API, busy+draft falls back to an aside so typing still does something.
   // (`send`/`queueSend` guard empty / image-only / busy themselves.)
   const submitComposer = (): void => {
     if (!activeId || !session || compacting) return
@@ -508,8 +508,8 @@ export function ConversationSurface() {
             </motion.div>
           )}
         </AnimatePresence>
-        {/* Queued-send: the message waiting to go out the instant this turn finishes. Main owns the slot,
-            so the chip reflects the real queued message (not an optimistic guess). Cancel returns its text
+        {/* A sent message the agent has not picked up yet. Main owns it, so the chip reflects the real
+            state (not an optimistic guess). Cancel returns its text
             to the composer. */}
         <AnimatePresence initial={false}>
           {session.queuedTurn && (
@@ -522,15 +522,15 @@ export function ConversationSurface() {
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-[13px] leading-5 text-text">{session.queuedTurn.text || '(attachment)'}</div>
                   <div className="text-[11px] text-text-muted">
-                    Queued. Sends when this turn finishes.
+                    {awaitingAnswer ? 'Sending after you answer' : 'Sending after this step'}
                     {session.queuedTurn.attachmentCount > 0 &&
                       ` · ${session.queuedTurn.attachmentCount} attachment${session.queuedTurn.attachmentCount === 1 ? '' : 's'}`}
                   </div>
                 </div>
                 <button
                   onClick={cancelQueued}
-                  title="Cancel queued message"
-                  aria-label="Cancel queued message"
+                  title="Cancel message"
+                  aria-label="Cancel message"
                   className="shrink-0 text-[13px] text-text-muted underline decoration-text-muted/40 underline-offset-2 transition-colors hover:text-text"
                 >
                   Cancel
@@ -652,8 +652,6 @@ export function ConversationSurface() {
               placeholder={
                 compacting
                   ? 'Compacting this chat. You can send again when it finishes.'
-                  : session.busy && queueAvailable
-                  ? 'Queue a message for when this turn finishes…'
                   : 'Message the agent…'
               }
               className="block max-h-[200px] w-full resize-none overflow-y-auto bg-transparent px-1 py-1.5 text-sm leading-5 outline-none placeholder:text-text-muted"
@@ -684,8 +682,7 @@ export function ConversationSurface() {
               }}
             />
             {/* Mid-turn, Stop is ALWAYS reachable (graceful interrupt). With a draft, the accent primary
-                QUEUES it (delivered when the turn ends) and a muted aside button stays beside it for a
-                side question. Idle → the one morphing mic/Send button.
+                SENDS it into the running turn and a muted aside button stays beside it for a side question. Idle → the one morphing mic/Send button.
                 These stay as plain rounded-full buttons — <Button> is rounded-lg and would change the shape. */}
             {session.busy ? (
               <>
@@ -700,7 +697,7 @@ export function ConversationSurface() {
                   </svg>
                 </button>
                 {/* Secondary, muted: ask a side question from this chat's context. Keeps its bg-aside
-                    identity; sits before the accent primary so queue reads as the default action. Text
+                    identity; sits before the accent primary so send reads as the default action. Text
                     only — an aside needs words. */}
                 {!compacting && draftHasText && (
                   <button
@@ -715,12 +712,12 @@ export function ConversationSurface() {
                     </svg>
                   </button>
                 )}
-                {/* Primary while busy: queue the draft. Accent send-style, matching the idle Send button. */}
+                {/* Primary while busy: the same Send the idle composer has. */}
                 {canQueue && !compacting && (
                   <button
                     onClick={submitComposer}
-                    title="Queue message"
-                    aria-label="Queue message"
+                    title="Send"
+                    aria-label="Send"
                     className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition-opacity hover:opacity-90"
                   >
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
